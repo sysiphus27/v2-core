@@ -1,0 +1,40 @@
+[package]
+name = "v2ray-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "v2ray"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+v2ray-common.workspace = true
+v2ray-conf.workspace = true
+v2ray-core.workspace = true
+v2ray-distro.workspace = true
+v2ray-proto.workspace = true
+v2ray-transport.workspace = true
+
+base64.workspace = true
+clap.workspace = true
+der.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+p256.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+x25519-dalek.workspace = true
+x509-cert.workspace = true

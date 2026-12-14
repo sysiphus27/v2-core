@@ -1,0 +1,46 @@
+[package]
+name = "v2ray-app-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+v2ray-common.workspace = true
+v2ray-core.workspace = true
+v2ray-proto.workspace = true
+v2ray-transport.workspace = true
+
+ahash.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+h2.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+idna.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-rustcrypto.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots.workspace = true

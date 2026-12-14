@@ -1,0 +1,8 @@
+# Build outputs (including isolated subagent target dirs)
+/target*
+**/*.rs.bk
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~

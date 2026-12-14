@@ -1,0 +1,29 @@
+[package]
+name = "v2ray-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+v2ray-common.workspace = true
+v2ray-proto.workspace = true
+
+ahash.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+prost-types.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "v2ray-binding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+v2ray-common.workspace = true
+v2ray-conf.workspace = true
+v2ray-core.workspace = true
+v2ray-distro.workspace = true
+v2ray-proto.workspace = true
+
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true

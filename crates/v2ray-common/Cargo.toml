@@ -1,0 +1,37 @@
+[package]
+name = "v2ray-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+v2ray-proto.workspace = true
+
+ahash.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+crossbeam-queue.workspace = true
+dashmap.workspace = true
+etherparse.workspace = true
+futures.workspace = true
+idna.workspace = true
+parking_lot.workspace = true
+pin-project-lite.workspace = true
+prost.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+smoltcp.workspace = true
+socket2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,146 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/v2ray-proto",
+    "crates/v2ray-common",
+    "crates/v2ray-core",
+    "crates/v2ray-transport",
+    "crates/v2ray-proxy",
+    "crates/v2ray-app-proxyman",
+    "crates/v2ray-app-dispatcher",
+    "crates/v2ray-app-router",
+    "crates/v2ray-app-dns",
+    "crates/v2ray-app-services",
+    "crates/v2ray-conf",
+    "crates/v2ray-distro",
+    "crates/v2ray-cli",
+    "crates/v2ray-binding",
+]
+
+[workspace.package]
+version = "5.57.2"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/sysiphus27/v2-core"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+v2ray-proto = { path = "crates/v2ray-proto" }
+v2ray-common = { path = "crates/v2ray-common" }
+v2ray-core = { path = "crates/v2ray-core" }
+v2ray-transport = { path = "crates/v2ray-transport" }
+v2ray-proxy = { path = "crates/v2ray-proxy" }
+v2ray-app-proxyman = { path = "crates/v2ray-app-proxyman" }
+v2ray-app-dispatcher = { path = "crates/v2ray-app-dispatcher" }
+v2ray-app-router = { path = "crates/v2ray-app-router" }
+v2ray-app-dns = { path = "crates/v2ray-app-dns" }
+v2ray-app-services = { path = "crates/v2ray-app-services" }
+v2ray-conf = { path = "crates/v2ray-conf" }
+v2ray-distro = { path = "crates/v2ray-distro" }
+
+# Async runtime & streaming
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+futures = "0.3"
+async-trait = "0.1"
+pin-project-lite = "0.2"
+
+# Memory, lock-free concurrency & collections
+bytes = "1.7"
+smallvec = { version = "1.13", features = ["serde", "union", "const_generics"] }
+crossbeam-queue = "0.3"
+parking_lot = "0.12"
+dashmap = "6.1"
+arc-swap = "1.7"
+ahash = "0.8"
+
+# Serialization, Protobuf & Config formats (100% Pure Rust)
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_yaml = "0.9"
+toml = "0.8"
+prost = "0.13"
+prost-types = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+prost-build = "0.13"
+protox = "0.7"
+base64 = "0.22"
+hex = "0.4"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+url = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# 100% Pure-Rust Cryptography (Zero C / OpenSSL / BoringSSL / ring / aws-lc-rs)
+aes = "0.8"
+aes-gcm = "0.10"
+cfb-mode = "0.8"
+cipher = "0.4"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+md-5 = "0.10"
+blake2 = "0.10"
+blake3 = { version = "1.5", default-features = false, features = ["std", "pure"] }
+hmac = "0.12"
+hkdf = "0.12"
+crc32fast = "1.4"
+crc = "3.2"
+subtle = "2.6"
+rand = "0.8"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+
+# Pure-Rust TLS & X.509 Certificate generation
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+rustls-pki-types = "1.8"
+rustls-pemfile = "2.1"
+webpki-roots = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
+der = { version = "0.7", features = ["alloc", "oid", "pem"] }
+spki = { version = "0.7", features = ["alloc", "pem"] }
+pkcs8 = { version = "0.10", features = ["alloc", "pem"] }
+
+# Networking, HTTP/1/2, WebSocket, gRPC, QUIC, DNS, Userspace TCP/IP & FEC
+socket2 = { version = "0.5", features = ["all"] }
+rustix = { version = "0.38", features = ["net", "fs", "process"] }
+libc = "0.2"
+httparse = "1.9"
+http = "1.1"
+http-body-util = "0.1"
+hyper = { version = "1.4", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto", "service"] }
+h2 = "0.4"
+tokio-tungstenite = "0.24"
+tower = "0.5"
+axum = "0.7"
+tonic = { version = "0.12", default-features = false, features = ["prost", "codegen", "transport"] }
+tonic-build = { version = "0.12", default-features = false, features = ["prost", "transport"] }
+tonic-web = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["bloom"] }
+hickory-proto = "0.24"
+etherparse = "0.16"
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
+raptorq = "2.0"
+reed-solomon-erasure = "6.0"
+flate2 = "1.0"
+brotli = "7.0"
+
+# Matchers, FS, CLI, Logging & Error handling
+regex = "1.11"
+idna = "1.0"
+walkdir = "2.5"
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "1.0"
