@@ -1,6 +1,6 @@
 # `v2-core` 开发期未决设计项与人工确认清单（`dev_todo.md`）
 
-> **生成阶段**：Step 2（多模块并行开发与单元自测完成）$\rightarrow$ **Step 3（等待人工确认）**  
+> **当前状态**：**Step 3 已完成人工确认**（2026-12-14：全部 12 项均确认采用 **Option A**，含 `DEV-12` 在 Step 4 合并纯 Rust QUIC Crypto 适配器）  
 > **对标基准**：`v2fly/v2ray-core` v5.57.2（Commit `1d5839f`）与 `sysiphus27/v2-doc/{design,analyze}/`  
 > **当前构建与自测状态**：全 Workspace 14 个 Crate、100% 纯 Rust（零 `ring`/`aws-lc-rs`/`OpenSSL`/`BoringSSL` C 密码依赖），`cargo test --workspace` **172 / 172 全部通过（0 失败）**。
 >
@@ -10,7 +10,7 @@
 
 ## 一、 安全传输与线协议互通边界（4 项）
 
-### [ ] `DEV-01`：`uTLS` 浏览器指纹伪装 —— 上游纯安全 `rustls` vs 仓库内 `rustls` 补丁分叉
+### [x] `DEV-01`：`uTLS` 浏览器指纹伪装 —— 上游纯安全 `rustls` vs 仓库内 `rustls` 补丁分叉
 - **Rust 位置**：[`crates/v2ray-transport/src/utls/mod.rs:380-496`](crates/v2ray-transport/src/utls/mod.rs)
 - **Go 基准位置**：`transport/internet/tls/utls/utls.go:42-174`
 - **分歧与权衡**：
@@ -19,7 +19,7 @@
   - **Option A（当前默认）**：维持 100% 上游无分叉 `rustls` + `rustls-rustcrypto` + `ClientHelloSpec` 引擎，零长期维护分叉成本。
   - **Option B**：在 `patches/v2ray-rustls-utls` 维护 `rustls` 补丁分叉，注入 `ClientHelloWireCustomizer` 以在线上逐字节发射 GREASE / Padding / ALPS，达成严格 JA3/JA4 指纹对齐。
 
-### [ ] `DEV-02`：纯 Rust `DTLS 1.2 PSK` 握手范围 —— 自研紧凑 PSK 握手 vs 完整 RFC 4279 多往返握手
+### [x] `DEV-02`：纯 Rust `DTLS 1.2 PSK` 握手范围 —— 自研紧凑 PSK 握手 vs 完整 RFC 4279 多往返握手
 - **Rust 位置**：[`crates/v2ray-transport/src/dtls/mod.rs:308-358`](crates/v2ray-transport/src/dtls/mod.rs)
 - **Go 基准位置**：`transport/internet/dtls/{dialer,listener}.go`（依赖 `pion/dtls/v2`）
 - **分歧与权衡**：
@@ -28,7 +28,7 @@
   - **Option A（当前默认）**：保持轻量纯 Rust DTLS 1.2 PSK 握手（适用于 `v2-core` 双端互通，代码精简零额外依赖）。
   - **Option B**：在 `v2ray-transport::dtls` 内补齐完整 RFC 4279/5246 `HelloVerifyRequest` + `ServerHelloDone` + `ClientKeyExchange` + `ChangeCipherSpec` + `Finished` 状态机，以直接与 Go `v2ray-core` DTLS 节点跨端互通。
 
-### [ ] `DEV-03`：第三方无规范协议 `VLite`（`xiaokangwang/VLite`）复刻边界
+### [x] `DEV-03`：第三方无规范协议 `VLite`（`xiaokangwang/VLite`）复刻边界
 - **Rust 位置**：[`crates/v2ray-proxy/src/vlite/mod.rs:1-100`](crates/v2ray-proxy/src/vlite/mod.rs)
 - **Go 基准位置**：`proxy/vlite/{inbound,outbound}/`（包装第三方个人仓库 `xiaokangwang/VLite`）
 - **分歧与权衡**：
@@ -37,7 +37,7 @@
   - **Option A（当前默认）**：保留当前 `protocol-vlite` 纯 Rust FEC/PacketArmor 实现（默认开启或设为可选 Feature），用于高丢包链路 `v2-core` 互通，不引入重型 SCTP 逆向。
   - **Option B**：将 `protocol-vlite` 从默认 Feature 移除（设为 opt-in），或进一步逆向对齐 Go `xiaokangwang/VLite` 线格式（含自定义 SCTP/Stabilizer）。
 
-### [ ] `DEV-04`：`Mux.Cool` 单子流调度失败隔离策略与 XUDP `global_id` 兼容
+### [x] `DEV-04`：`Mux.Cool` 单子流调度失败隔离策略与 XUDP `global_id` 兼容
 - **Rust 位置**：[`crates/v2ray-common/src/mux/server.rs:195-217`](crates/v2ray-common/src/mux/server.rs)、[`crates/v2ray-common/src/mux/frame.rs:171-257`](crates/v2ray-common/src/mux/frame.rs)
 - **Go 基准位置**：`common/mux/server.go:125-131`、`common/mux/frame.go:63-145`
 - **分歧与权衡**：
@@ -51,7 +51,7 @@
 
 ## 二、 修复 Go 原版源码 Bug vs 严格历史行为兼容（5 项）
 
-### [ ] `DEV-05`：路由器 `domainStrategy = "UseIP"` 的行为语义
+### [x] `DEV-05`：路由器 `domainStrategy = "UseIP"` 的行为语义
 - **Rust 位置**：[`crates/v2ray-app-router/src/lib.rs:189-193`](crates/v2ray-app-router/src/lib.rs)
 - **Go 基准位置**：`app/router/config.proto:133`、`app/router/router.go:101-131`
 - **分歧与权衡**：
@@ -60,7 +60,7 @@
   - **Option A（当前默认）**：保持与 Go `v2ray-core` 100% 一致的路由行为（`UseIP` 等效 `AsIs`），同时在启动期打印 `tracing::warn!` 提示用户改用 `IPOnDemand` 或 `IPIfNonMatch`。
   - **Option B**：将 `UseIP` 修正为按需解析（等效 `IpOnDemand`）或进入路由前预先解析目标 IP。
 
-### [ ] `DEV-06`：嗅探器 `fakedns+others` 死代码激活与 `destOverride` 前缀隔离
+### [x] `DEV-06`：嗅探器 `fakedns+others` 死代码激活与 `destOverride` 前缀隔离
 - **Rust 位置**：[`crates/v2ray-app-dispatcher/src/sniffer/mod.rs:80-115`](crates/v2ray-app-dispatcher/src/sniffer/mod.rs)、[`mod.rs:993-1048`](crates/v2ray-app-dispatcher/src/sniffer/mod.rs)
 - **Go 基准位置**：`app/dispatcher/fakednssniffer.go:90-120`、`app/dispatcher/default.go:181-200`
 - **分歧与权衡**：
@@ -69,7 +69,7 @@
   - **Option A（当前默认）**：修复并完整激活 `FakeDnsThenOthers`（覆盖 TCP & UDP，包括分片 QUIC Initial `NeedMoreData` 透传），且严格隔离 `"fakedns"` 与 `"fakedns+others"` 覆写判定。
   - **Option B**：严格兼容 Go 源码历史行为（禁用 LRU 未命中时的协议回退）。
 
-### [ ] `DEV-07`：`RestfulAPI` 服务的 `auth_token` 鉴权漏洞修复
+### [x] `DEV-07`：`RestfulAPI` 服务的 `auth_token` 鉴权漏洞修复
 - **Rust 位置**：[`crates/v2ray-app-services/src/restfulapi/mod.rs:79-91`](crates/v2ray-app-services/src/restfulapi/mod.rs)
 - **Go 基准位置**：`app/restfulapi/restful_api.go:54-80`
 - **分歧与权衡**：
@@ -78,7 +78,7 @@
   - **Option A（当前默认）**：当 `config.auth_token` 非空时强制执行常量时间（`subtle::ConstantTimeEq`）Bearer Token 校验，仅放行 `/ping` 健康探针。
   - **Option B**：复现 Go 源码行为，默认不拦截未携带 Token 的请求。
 
-### [ ] `DEV-08`：BitTorrent `uTP` 嗅探器的 32 位微秒时间戳时钟源约束
+### [x] `DEV-08`：BitTorrent `uTP` 嗅探器的 32 位微秒时间戳时钟源约束
 - **Rust 位置**：[`crates/v2ray-app-dispatcher/src/sniffer/mod.rs:797-876`](crates/v2ray-app-dispatcher/src/sniffer/mod.rs)
 - **Go 基准位置**：`common/protocol/bittorrent/bittorrent.go:37-90`
 - **分歧与权衡**：
@@ -87,7 +87,7 @@
   - **Option A（当前默认）**：保留 BEP 29 结构校验 + `u32::wrapping_sub` $\pm 30$ 分钟墙钟校验（零误报）。
   - **Option B**：去掉墙钟时间戳限制，仅依靠 BEP 29 版本/类型/扩展链/窗口不变量识别，以覆盖使用单调时钟的 `libutp` 客户端。
 
-### [ ] `DEV-09`：传输层 `httpupgrade` 超大首包 0-RTT 与 `headers/http` 单边配置 Bug 修复
+### [x] `DEV-09`：传输层 `httpupgrade` 超大首包 0-RTT 与 `headers/http` 单边配置 Bug 修复
 - **Rust 位置**：[`crates/v2ray-transport/src/httpupgrade/mod.rs:101-140`](crates/v2ray-transport/src/httpupgrade/mod.rs)、[`crates/v2ray-transport/src/headers/mod.rs:413-436`](crates/v2ray-transport/src/headers/mod.rs)
 - **Go 基准位置**：`transport/internet/httpupgrade/dialer.go:41-63`、`transport/internet/headers/http/http.go:369-388`
 - **分歧与权衡**：
@@ -102,7 +102,7 @@
 
 ## 三、 运行时权限降级、依赖选型与内部重构（3 项）
 
-### [ ] `DEV-10`：Linux 非特权环境（无 `CAP_NET_ADMIN` / `/dev/net/tun`）降级策略
+### [x] `DEV-10`：Linux 非特权环境（无 `CAP_NET_ADMIN` / `/dev/net/tun`）降级策略
 - **Rust 位置**：
   - [`crates/v2ray-app-services/src/tun/mod.rs:861-875`](crates/v2ray-app-services/src/tun/mod.rs)
   - [`crates/v2ray-transport/src/sockopt/mod.rs:125-172`](crates/v2ray-transport/src/sockopt/mod.rs)
@@ -114,7 +114,7 @@
   - **Option A（当前默认）**：平滑降级并记录 `tracing::warn!`——`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` 遇 `EPERM` 退回普通 `SO_SNDBUF`/`SO_RCVBUF`；`TUN` 遇 `EPERM`/`ENOENT` 进入非特权休眠模式（可通过环境变量 `V2RAY_TUN_STRICT=1` 强制 fail-hard）；`dokodemo` UDP TPROXY 回包无权限时退回普通 UDP 套接字。
   - **Option B**：严格对齐 Go，任何需 `CAP_NET_ADMIN` 的选项失败一律立即返回 `Err(EPERM)` 拒绝启动。
 
-### [ ] `DEV-11`：路由七层属性脚本引擎 —— 轻量纯 Rust 内嵌 Starlark 求值器 vs 引入 Meta `starlark` Crate
+### [x] `DEV-11`：路由七层属性脚本引擎 —— 轻量纯 Rust 内嵌 Starlark 求值器 vs 引入 Meta `starlark` Crate
 - **Rust 位置**：[`crates/v2ray-app-router/src/starlark_attr/mod.rs:1-40`](crates/v2ray-app-router/src/starlark_attr/mod.rs)
 - **Go 基准位置**：`app/router/condition.go:277-325`（`go.starlark.net`）
 - **分歧与权衡**：
@@ -123,7 +123,7 @@
   - **Option A（当前默认）**：保留零依赖轻量纯 Rust `StarlarkAttrMatcher`（与 Go `condition.go:282` 仅包裹单表达式 `satisfied=(<code>)` 的设计天然契合，体积最小、求值微秒级）。
   - **Option B**：替换为 Meta 官方 `starlark` crate（可放在可选 Feature `full-starlark` 下）。
 
-### [ ] `DEV-12`：纯 Rust QUIC Crypto 适配器代码复用整合（`v2ray-transport` / `v2ray-app-dns` / `v2ray-proxy`）
+### [x] `DEV-12`：纯 Rust QUIC Crypto 适配器代码复用整合（`v2ray-transport` / `v2ray-app-dns` / `v2ray-proxy`）
 - **Rust 位置**：
   - [`crates/v2ray-transport/src/quic/mod.rs`](crates/v2ray-transport/src/quic/mod.rs)
   - [`crates/v2ray-app-dns/src/transport/doq_crypto.rs`](crates/v2ray-app-dns/src/transport/doq_crypto.rs)
