@@ -1,45 +1,74 @@
-# v2-core — 100% Pure-Rust Replication of `v2fly/v2ray-core` (v5.57.2)
+# v2-core
 
-`v2-core` is a 100% pure-Rust, memory-safe, zero-C/C++-FFI replication of [`v2fly/v2ray-core`](https://github.com/v2fly/v2ray-core) (v5.57.2), designed for full configuration compatibility (V4 JSON/YAML/TOML multi-file merge + V5 Protobuf reflection `50000` custom extensions & Restricted Mode), wire-level protocol interoperability, and gRPC control-plane parity.
+基于纯 Rust 实现的 [`v2fly/v2ray-core`](https://github.com/v2fly/v2ray-core)（v5.57.2）核心，兼容 V4 / V5 配置格式，支持主流代理协议与传输层、智能路由 / DNS、以及 Linux TUN / macOS `utun`。
 
-## Engineering Principles
+---
 
-1. **100% Pure Rust (Zero C/C++ Dependencies)**: No OpenSSL, BoringSSL, `ring`, `aws-lc-rs`, or C++ `protoc` required (`protox` + RustCrypto + `rustls-rustcrypto` + `smoltcp` + `etherparse`).
-2. **Strict Ownership DAG**: `Instance(Arc<InstanceKernel>)` owns the sole strong root; all internal features and handlers hold `InstanceHandle(Weak<InstanceKernel>)` to prevent reference cycles across `instman` child instances and hot-unloaded handlers.
-3. **Source-Truth Wire Parity**: Strictly aligned with `v2fly/v2ray-core` v5.57.2 wire encodings, KDF quirks, and transport behaviors.
+## 安装
 
-## Cargo Workspace & Module Directory Map
+### 方式一：一键脚本安装（推荐）
 
-| Architecture Module | Crate Path | Key Submodules & Responsibilities |
-| :--- | :--- | :--- |
-| **Module 1: Microkernel & Feature Contracts** | `crates/v2ray-proto` | Pure-Rust `protox` compilation of all 110 V2Ray v5 `.proto` files, `FILE_DESCRIPTOR_SET`, `types.v2fly.org/` `Any` helpers |
-| | `crates/v2ray-core` | `InstanceKernel`, `InstanceHandle`, `RequireDeps` re-entrant fixpoint DI, `Feature` traits, 4-tier `RootEnv`/`AppEnv`/`ProxyEnv`/`TransportEnv`, `ScopedTransientStorage`, `DeferredPersistentStorage`, `ComponentRegistry` |
-| **Module 2: CLI, Bindings & Config Compilers** | `crates/v2ray-conf` | `jsonc` (10-state line-preserving stripper), `merge` (3-phase AST merge), `geodata` (`standard` + 8KB zero-alloc `0x0A` `memconservative`), `v4` & `v5` (`prost-reflect` + `50000` extensions + Restricted Mode) |
-| | `crates/v2ray-distro` | Dead-strip-proof Cargo-feature-driven component registration table |
-| | `crates/v2ray-cli` | `v2ray` CLI daemon (`run`, `test`, `convert`, `version`, `api`, `tls`, `uuid`, `x25519`, `engineering tlsmirror-enrollment-link`) |
-| | `crates/v2ray-binding` | Sandboxed host/mobile binding (`rlib`, `#![forbid(unsafe_code)]`) without `os.Chdir` pollution |
-| **Module 3: Traffic Dispatch & Proxy Management** | `crates/v2ray-app-proxyman` | `inbound` (static TCP/UDP workers, ABA-safe `UdpWorker`, $O(1)$ RAII dynamic port rotation), `outbound` (DAG Mode A/B proxy chains, `Mux`, `PacketAddr`) |
-| | `crates/v2ray-app-dispatcher` | `DefaultDispatcher`, zero-loss `CachedReader`, `sniffer` (HTTP, TLS, zero-alloc RFC 9001 QUIC Initial, BitTorrent/uTP, FakeDNS composite), `stats` |
-| **Module 4: Smart Routing & DNS Engine** | `crates/v2ray-app-router` | Sync/async hybrid `Router`, shared `IpRangeSet` `geoip`, `starlark_attr`, `balancer` (`random`, `leastPing`, `leastLoad`) |
-| | `crates/v2ray-app-dns` | Singleflight `cache`, `hosts`, `transport` (UDP/TCP/DoH/DoQ + RFC 7871 EDNS0), `u128` `SlabBiLru` `fakedns` |
-| **Module 5: Proxy Protocol Codecs** | `crates/v2ray-proxy` | `vmess` (`VmessNestedHmac`, `Shake128`, AEAD), `vless`, `trojan`, `shadowsocks`, `shadowsocks2022`, `wireguard`, `hysteria2`, `vlite` (official 7-layer wire stack), `dokodemo`, `freedom`, `dns`, `socks`, `http`, `loopback`, `blackhole`, `fallback`, `drainer` |
-| **Module 6: Transports & Network Security** | `crates/v2ray-transport` | `internet`, `sockopt` (MPTCP, TFO, TPROXY), `tagged`, `headers`, `tcp`, `udp`, `uds` (108B abstract padding), `ws` (0-RTT), `httpupgrade` (0-RTT), `grpc` (Gun), `h2`, custom big-endian `mkcp`, `quic`, `dtls` (`pion/dtls/v3` 6-Flight PSK), `request`, `rrpit` (`smux` v1/v2 + RaptorQ), `tls` (chain pinning/dynamic CA/ECH), `utls` (wire-exact `ClientHello` via `patches/rustls`), `tlsmirror` (`mirrorenrollment` + RoundTripper) |
-| **Module 7: Common Runtime & Extension Services** | `crates/v2ray-common` | 4-tier RAII `IoBuffer` pool, 3-state cooperative `Pipe`, zero-lock `ActivityTimer`, `mux` (`v1.mux.cool:9527`), `packetaddr`, `strmatcher` (`ahash` CHD MPH + AC automaton), `antireplay`, `dual_stack`, `packetswitch`, `stun` |
-| | `crates/v2ray-app-services` | `policy`, `stats`, `log`, `storage`, `reverse`, `tun` (`etherparse` + `smoltcp` pre-poll SYN hook), `observatory`, `subscription` (`.jsont` Go-template engine), `commander` & `webcommander`, `restfulapi`, `instman`, `browserforwarder`, `webrtc` (`Port Blossom`) |
+配套工具集见 [`sysiphus27/v2-tool`](https://github.com/sysiphus27/v2-tool)：
 
-## Build & Verification
+- **Linux 服务端（自动安装并加入 systemd 开机自启动）**
+  ```bash
+  bash <(curl -fsSL https://raw.githubusercontent.com/sysiphus27/v2-tool/main/server/install_server.sh)
+  ```
+
+- **macOS / Linux 客户端（`v2-tui`，首次启动自动下载 `v2-core`）**
+  ```bash
+  bash <(curl -fsSL https://raw.githubusercontent.com/sysiphus27/v2-tool/main/client/install_tui.sh)
+  ~/.v2/bin/v2-tui
+  ```
+
+### 方式二：直接下载预编译二进制
+
+前往 [Releases](https://github.com/sysiphus27/v2-core/releases) 下载对应平台文件并校验 `SHA256SUMS`：
+
+| 平台 | 文件名 |
+| :--- | :--- |
+| Linux x86_64 (glibc ≥ 2.34) | `v2ray-linux-amd64` |
+| Linux x86_64 (静态 musl) | `v2ray-linux-amd64-musl` |
+| Linux ARM64 | `v2ray-linux-arm64` |
+| Linux ARMv7 | `v2ray-linux-armv7` |
+| Linux x86 (32-bit) | `v2ray-linux-386` |
+| macOS Apple Silicon | `v2ray-darwin-arm64` |
+| macOS Intel | `v2ray-darwin-amd64` |
+
+以 Linux x86_64 为例：
 
 ```bash
-# Run full workspace unit tests (284 tests, 0 warnings)
-cargo test --workspace
-
-# Build release binary
-cargo build --release --bin v2ray
-
-# Verify zero C/C++ crypto dependencies (must print nothing)
-cargo tree --edges normal | rg '(\bring\b|aws-lc|openssl|boring)'
-
-# Run v2ray CLI
-./target/release/v2ray version
-./target/release/v2ray run -c config.json
+curl -fsSLO https://github.com/sysiphus27/v2-core/releases/latest/download/v2ray-linux-amd64
+curl -fsSLO https://github.com/sysiphus27/v2-core/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+chmod +x v2ray-linux-amd64
+sudo mv v2ray-linux-amd64 /usr/local/bin/v2ray
 ```
+
+### 方式三：从源码编译
+
+需要 Rust 工具链（`cargo`）：
+
+```bash
+git clone https://github.com/sysiphus27/v2-core.git
+cd v2-core
+cargo build --release --bin v2ray
+./target/release/v2ray version
+```
+
+---
+
+## 基本使用
+
+```bash
+# 查看版本
+v2ray version
+
+# 校验配置文件
+v2ray test -c config.json
+
+# 启动服务
+v2ray run -c config.json
+```
+
+常用子命令：`run`、`test`、`convert`、`version`、`uuid`、`x25519`、`tls`、`api`。
