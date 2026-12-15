@@ -1,3 +1,5 @@
+pub mod enrollment;
+
 use crate::{internet, sockopt, tagged, tcp, tls};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit as _},
@@ -13,6 +15,7 @@ use hkdf::Hkdf;
 use prost_types::Any;
 use sha2::Sha256;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -20,10 +23,11 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_util::sync::CancellationToken;
 use v2ray_common::{Address, ConnectionMeta, Destination, SessionContext, V2Error, V2Result};
 use v2ray_core::{
     BoxedTransportListener, BoxedTransportStream, InstanceHandle, OnInboundConnection,
-    SecurityEngine, TransportEnv, TransportPlugin,
+    SecurityEngine, TransportEnv, TransportListener, TransportPlugin,
 };
 use v2ray_proto::unpack_any;
 use v2ray_proto::v2ray::core::transport::internet::{
@@ -586,33 +590,70 @@ struct CapturedHandshake {
 
 /// Shared lock-free-friendly handshake collector bridging concurrent C2S and S2C workers so
 /// multi-record handshakes and TLS 1.3 `HelloRetryRequest` roundtrips flow without deadlock!
+/// When `enrollment_processor` is configured on a server session, enrolls the carrier connection
+/// synchronously as soon as `ServerHello` arrives (BEFORE forwarding `ServerHello` to the client!)
+/// and holds the RAII `EnrollmentGuard` until all carrier tasks drop.
 struct HandshakeCollector {
     state: parking_lot::Mutex<(Option<[u8; 32]>, Option<([u8; 32], u16, u16)>)>,
     tx: tokio::sync::watch::Sender<Option<CapturedHandshake>>,
+    enrollment_processor: Option<Arc<enrollment::ServerEnrollmentProcessor>>,
+    enrollment_guard: parking_lot::Mutex<Option<enrollment::EnrollmentGuard>>,
 }
 
 impl HandshakeCollector {
     fn new() -> (Arc<Self>, tokio::sync::watch::Receiver<Option<CapturedHandshake>>) {
+        Self::with_enrollment(None)
+    }
+
+    fn with_enrollment(
+        enrollment_processor: Option<Arc<enrollment::ServerEnrollmentProcessor>>,
+    ) -> (Arc<Self>, tokio::sync::watch::Receiver<Option<CapturedHandshake>>) {
         let (tx, rx) = tokio::sync::watch::channel(None);
         (
             Arc::new(Self {
                 state: parking_lot::Mutex::new((None, None)),
                 tx,
+                enrollment_processor,
+                enrollment_guard: parking_lot::Mutex::new(None),
             }),
             rx,
         )
     }
 
+    fn maybe_enroll(&self, cr: &[u8; 32], sr: &[u8; 32]) {
+        let Some(ref proc) = self.enrollment_processor else {
+            return;
+        };
+        let mut guard_slot = self.enrollment_guard.lock();
+        if guard_slot.is_none() {
+            match proc.register_connection(cr, sr) {
+                Ok(guard) => *guard_slot = Some(guard),
+                Err(e) => {
+                    tracing::warn!("TLSMirror server failed to enroll carrier connection: {e}");
+                }
+            }
+        }
+    }
+
     fn record_client_random(&self, cr: [u8; 32]) {
-        let mut g = self.state.lock();
-        g.0 = Some(cr);
-        if let (Some(client_random), Some((server_random, cipher_suite, legacy_version))) = *g {
-            let _ = self.tx.send(Some(CapturedHandshake {
-                client_random,
-                server_random,
-                cipher_suite,
-                legacy_version,
-            }));
+        let captured = {
+            let mut g = self.state.lock();
+            g.0 = Some(cr);
+            match *g {
+                (Some(client_random), Some((server_random, cipher_suite, legacy_version))) => {
+                    Some(CapturedHandshake {
+                        client_random,
+                        server_random,
+                        cipher_suite,
+                        legacy_version,
+                    })
+                }
+                _ => None,
+            }
+        };
+        if let Some(hs) = captured {
+            self.maybe_enroll(&hs.client_random, &hs.server_random);
+            let _ = self.tx.send(Some(hs));
         }
     }
 
@@ -620,15 +661,24 @@ impl HandshakeCollector {
         if sr == HELLO_RETRY_REQUEST_RANDOM {
             return;
         }
-        let mut g = self.state.lock();
-        g.1 = Some((sr, cipher_suite, legacy_version));
-        if let (Some(client_random), Some((server_random, suite, ver))) = *g {
-            let _ = self.tx.send(Some(CapturedHandshake {
-                client_random,
-                server_random,
-                cipher_suite: suite,
-                legacy_version: ver,
-            }));
+        let captured = {
+            let mut g = self.state.lock();
+            g.1 = Some((sr, cipher_suite, legacy_version));
+            match *g {
+                (Some(client_random), Some((server_random, suite, ver))) => {
+                    Some(CapturedHandshake {
+                        client_random,
+                        server_random,
+                        cipher_suite: suite,
+                        legacy_version: ver,
+                    })
+                }
+                _ => None,
+            }
+        };
+        if let Some(hs) = captured {
+            self.maybe_enroll(&hs.client_random, &hs.server_random);
+            let _ = self.tx.send(Some(hs));
         }
     }
 }
@@ -658,6 +708,8 @@ async fn run_real_carrier_client_handshake(
     mut meta: ConnectionMeta,
     cfg: &TlsMirrorConfig,
     server_name_fallback: Option<&str>,
+    env: &TransportEnv,
+    instance: &InstanceHandle,
 ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
     let primary_key = parse_primary_key(cfg)?;
     let padding_enabled = cfg
@@ -716,6 +768,11 @@ async fn run_real_carrier_client_handshake(
     let (mut remote_read, mut remote_write) = tokio::io::split(remote_conn);
     let (hs_collector, mut hs_rx_c2s) = HandshakeCollector::new();
     let mut hs_rx_s2c = hs_rx_c2s.clone();
+    let hs_rx_enroll = hs_rx_c2s.clone();
+
+    let session_cancel = CancellationToken::new();
+    let c2s_cancel = session_cancel.clone();
+    let s2c_cancel = session_cancel.clone();
 
     let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
     let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -729,6 +786,9 @@ async fn run_real_carrier_client_handshake(
         let mut c2s_tx_crypto: Option<(TlsMirrorDirectionCrypto, u16)> = None;
         let mut carrier_eof = false;
         loop {
+            if c2s_cancel.is_cancelled() {
+                break;
+            }
             if c2s_tx_crypto.is_none() {
                 if let Some(hs) = *hs_rx_c2s.borrow_and_update() {
                     let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &c2s_explicit_suites);
@@ -749,6 +809,7 @@ async fn run_real_carrier_client_handshake(
 
             tokio::select! {
                 biased;
+                _ = c2s_cancel.cancelled() => break,
                 _ = hs_rx_c2s.changed(), if !crypto_ready => {}
                 carrier_res = local_carrier_rx.recv(), if !carrier_eof => {
                     match carrier_res {
@@ -799,7 +860,15 @@ async fn run_real_carrier_client_handshake(
     tokio::spawn(async move {
         let mut s2c_rx_crypto: Option<TlsMirrorDirectionCrypto> = None;
         let mut local_write_closed = false;
-        while let Ok(Some(mut rec)) = CarrierTlsRecord::read_from(&mut remote_read).await {
+        loop {
+            let rec_opt = tokio::select! {
+                _ = s2c_cancel.cancelled() => break,
+                res = CarrierTlsRecord::read_from(&mut remote_read) => match res {
+                    Ok(opt) => opt,
+                    Err(_) => break,
+                }
+            };
+            let Some(mut rec) = rec_opt else { break; };
             if rec.record_type == TLS_CONTENT_HANDSHAKE {
                 if let Ok((sr, suite)) = extract_server_hello_random_and_suite(&rec.fragment) {
                     s2c_collector.record_server_hello(sr, suite, rec.legacy_version);
@@ -846,9 +915,52 @@ async fn run_real_carrier_client_handshake(
     });
 
     // Wait for the REAL pure-Rust carrier TLS handshake to complete before exposing the covert stream!
-    let negotiated_alpn = hs_done_rx
-        .await
-        .map_err(|_| V2Error::crypto("TLSMirror carrier TLS client task terminated"))??;
+    let negotiated_alpn = match hs_done_rx.await {
+        Ok(Ok(alpn)) => alpn,
+        Ok(Err(e)) => {
+            session_cancel.cancel();
+            return Err(e);
+        }
+        Err(_) => {
+            session_cancel.cancel();
+            return Err(V2Error::crypto(
+                "TLSMirror carrier TLS client task terminated",
+            ));
+        }
+    };
+
+    // If connection enrollment is configured, verify that the server enrolled this carrier
+    // connection BEFORE exposing the covert stream (`tlsmirror/server/client.go:217-233`).
+    if let Some(enrol_cfg) = &cfg.connection_enrolment {
+        let hs = (*hs_rx_enroll.borrow()).ok_or_else(|| {
+            session_cancel.cancel();
+            V2Error::crypto("missing captured carrier TLS handshake randoms for enrollment")
+        })?;
+        let confirmor =
+            match enrollment::get_or_create_client_confirmor(&primary_key, enrol_cfg, env, instance)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    session_cancel.cancel();
+                    return Err(e);
+                }
+            };
+        let resp = match confirmor.confirm(&hs.client_random, &hs.server_random).await {
+            Ok(r) => r,
+            Err(e) => {
+                session_cancel.cancel();
+                return Err(e);
+            }
+        };
+        if !resp.enrolled {
+            session_cancel.cancel();
+            return Err(V2Error::protocol(
+                "TLSMirror connection enrollment rejected by server",
+            ));
+        }
+    }
+
     meta.sni = Some(Arc::from(sni_str));
     if let Some(alpn) = negotiated_alpn {
         meta.negotiated_alpn = Some(Arc::from(alpn));
@@ -871,6 +983,7 @@ async fn run_real_carrier_standalone_server_handshake(
     client_conn: BoxedTransportStream,
     mut meta: ConnectionMeta,
     cfg: &TlsMirrorConfig,
+    enrollment_processor: Option<Arc<enrollment::ServerEnrollmentProcessor>>,
 ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
     let primary_key = parse_primary_key(cfg)?;
     let padding_enabled = cfg
@@ -914,7 +1027,7 @@ async fn run_real_carrier_standalone_server_handshake(
 
     let (mut c_read, mut c_write) = tokio::io::split(client_conn);
     let (o_read, mut o_write) = tokio::io::split(mirror_srv_io);
-    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::new();
+    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::with_enrollment(enrollment_processor);
     let mut hs_rx_c2s = hs_rx_s2c.clone();
 
     let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -1079,11 +1192,12 @@ impl SecurityEngine for TlsMirrorEngine {
         meta: ConnectionMeta,
         security_settings: &Any,
         server_name_fallback: Option<&str>,
-        _env: &TransportEnv,
-        _instance: &InstanceHandle,
+        env: &TransportEnv,
+        instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let cfg = unpack_any::<TlsMirrorConfig>(security_settings)?;
-        run_real_carrier_client_handshake(conn, meta, &cfg, server_name_fallback).await
+        run_real_carrier_client_handshake(conn, meta, &cfg, server_name_fallback, env, instance)
+            .await
     }
 
     async fn wrap_server(
@@ -1095,7 +1209,7 @@ impl SecurityEngine for TlsMirrorEngine {
         _instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let cfg = unpack_any::<TlsMirrorConfig>(security_settings)?;
-        run_real_carrier_standalone_server_handshake(conn, meta, &cfg).await
+        run_real_carrier_standalone_server_handshake(conn, meta, &cfg, None).await
     }
 }
 
@@ -1126,6 +1240,7 @@ async fn run_carrier_mitm_server_session(
     meta: ConnectionMeta,
     cfg: TlsMirrorConfig,
     on_conn: OnInboundConnection,
+    enrollment_processor: Option<Arc<enrollment::ServerEnrollmentProcessor>>,
 ) -> V2Result<()> {
     let primary_key = parse_primary_key(&cfg)?;
     let padding_enabled = cfg
@@ -1137,7 +1252,7 @@ async fn run_carrier_mitm_server_session(
 
     let (mut c_read, mut c_write) = tokio::io::split(client_conn);
     let (o_read, mut o_write) = tokio::io::split(origin_conn);
-    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::new();
+    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::with_enrollment(enrollment_processor);
     let mut hs_rx_c2s = hs_rx_s2c.clone();
 
     let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -1297,6 +1412,27 @@ async fn run_carrier_mitm_server_session(
     Ok(())
 }
 
+struct TlsMirrorListener {
+    local_addr: Option<SocketAddr>,
+    cancel: CancellationToken,
+    enrollment: Option<Arc<enrollment::ServerEnrollmentRuntime>>,
+}
+
+#[async_trait]
+impl TransportListener for TlsMirrorListener {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    async fn close(&self) -> V2Result<()> {
+        self.cancel.cancel();
+        if let Some(ref rt) = self.enrollment {
+            rt.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl TransportPlugin for TlsMirrorEngine {
     fn protocol_name(&self) -> &'static str {
@@ -1316,12 +1452,25 @@ impl TransportPlugin for TlsMirrorEngine {
         instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let cfg = extract_tlsmirror_config(stream_config)?;
+        let dial_ctx = if cfg.connection_enrolment.is_some() {
+            let primary_key = parse_primary_key(&cfg)?;
+            let server_id = enrollment::derive_enrollment_server_identifier(&primary_key)?;
+            enrollment::check_and_prepare_dial_context(ctx, &server_id)?
+        } else {
+            ctx.clone()
+        };
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
         let (raw_conn, meta) =
-            tagged::dial_system_stream(ctx, dest.clone(), sock_cfg, instance).await?;
-        let any = v2ray_proto::pack_any(&cfg);
-        self.wrap_client(raw_conn, meta, &any, dest.address.as_domain(), env, instance)
-            .await
+            tagged::dial_system_stream(&dial_ctx, dest.clone(), sock_cfg, instance).await?;
+        run_real_carrier_client_handshake(
+            raw_conn,
+            meta,
+            &cfg,
+            dest.address.as_domain(),
+            env,
+            instance,
+        )
+        .await
     }
 
     async fn listen_stream(
@@ -1339,8 +1488,27 @@ impl TransportPlugin for TlsMirrorEngine {
         let local_addr = listener.local_addr().ok();
 
         let cancel = env.instance_cancel().child_token();
+
+        let enrollment_runtime = if let Some(ref enrol_cfg) = cfg.connection_enrolment {
+            let primary_key = parse_primary_key(&cfg)?;
+            Some(Arc::new(
+                enrollment::ServerEnrollmentRuntime::start(
+                    &primary_key,
+                    enrol_cfg,
+                    env,
+                    instance,
+                    cancel.child_token(),
+                )
+                .await?,
+            ))
+        } else {
+            None
+        };
+        let enrollment_processor = enrollment_runtime
+            .as_ref()
+            .map(|rt| Arc::clone(rt.processor()));
+
         let loop_cancel = cancel.clone();
-        let env_cloned = env.clone();
         let inst_cloned = instance.clone();
 
         tokio::spawn(async move {
@@ -1350,9 +1518,9 @@ impl TransportPlugin for TlsMirrorEngine {
                     res = listener.accept() => {
                         let Ok((raw_tcp, peer_addr)) = res else { continue; };
                         let mcfg = cfg.clone();
-                        let env_c = env_cloned.clone();
                         let inst_c = inst_cloned.clone();
                         let cb = Arc::clone(&on_conn);
+                        let enrol_proc = enrollment_processor.clone();
 
                         tokio::spawn(async move {
                             let _ = raw_tcp.set_nodelay(true);
@@ -1383,15 +1551,19 @@ impl TransportPlugin for TlsMirrorEngine {
                                         meta,
                                         mcfg,
                                         cb,
+                                        enrol_proc,
                                     )
                                     .await;
                                 }
                             } else {
                                 // Standalone direct mode backed by real in-process carrier TLS server
-                                let any = v2ray_proto::pack_any(&mcfg);
-                                if let Ok((s, m)) = TlsMirrorEngine
-                                    .wrap_server(client_conn, meta, &any, &env_c, &inst_c)
-                                    .await
+                                if let Ok((s, m)) = run_real_carrier_standalone_server_handshake(
+                                    client_conn,
+                                    meta,
+                                    &mcfg,
+                                    enrol_proc,
+                                )
+                                .await
                                 {
                                     cb(s, m);
                                 }
@@ -1402,9 +1574,10 @@ impl TransportPlugin for TlsMirrorEngine {
             }
         });
 
-        Ok(Box::new(internet::SimpleCancelListener {
+        Ok(Box::new(TlsMirrorListener {
             local_addr,
             cancel,
+            enrollment: enrollment_runtime,
         }))
     }
 }
@@ -1712,5 +1885,266 @@ mod tests {
 
         client.shutdown().await.unwrap();
         mitm_ln.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_tlsmirror_carrier_handshake_enrollment_accepted_and_rejected() {
+        use std::collections::HashMap;
+        use v2ray_core::features::{Feature, OutboundHandler, OutboundManager};
+        use v2ray_proto::v2ray::core::transport::internet::{
+            request::roundtripper::httprt::{
+                ClientConfig as HttpRtClientConfig, HttpConfig as HttpRtHttpConfig,
+                ServerConfig as HttpRtServerConfig,
+            },
+            tlsmirror::mirrorenrollment::{
+                roundtripperenrollmentconfirmation::{
+                    ClientConfig as RttClientConfig, ServerConfig as RttServerConfig,
+                },
+                Config as EnrollmentConfig,
+            },
+        };
+
+        struct MapOutboundManager {
+            handlers: parking_lot::Mutex<HashMap<String, Arc<dyn OutboundHandler>>>,
+        }
+        impl Feature for MapOutboundManager {
+            fn name(&self) -> &'static str {
+                "map-om"
+            }
+        }
+        #[async_trait]
+        impl OutboundManager for MapOutboundManager {
+            fn get_handler(&self, tag: &str) -> Option<Arc<dyn OutboundHandler>> {
+                self.handlers.lock().get(tag).cloned()
+            }
+            fn get_default_handler(&self) -> Option<Arc<dyn OutboundHandler>> {
+                None
+            }
+            async fn add_handler(&self, h: Arc<dyn OutboundHandler>) -> V2Result<()> {
+                self.handlers.lock().insert(h.tag().to_owned(), h);
+                Ok(())
+            }
+            async fn remove_handler(&self, tag: &str) -> V2Result<()> {
+                self.handlers.lock().remove(tag);
+                Ok(())
+            }
+            fn select(&self, _selectors: &[String]) -> Vec<Arc<str>> {
+                Vec::new()
+            }
+        }
+
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let handle = inst.handle();
+        let om = Arc::new(MapOutboundManager {
+            handlers: parking_lot::Mutex::new(HashMap::new()),
+        });
+        handle
+            .add_feature::<dyn OutboundManager>(Arc::clone(&om) as _, om)
+            .unwrap();
+
+        let env = TransportEnv::standalone();
+        let pk = vec![0x88u8; 32];
+        let sid = enrollment::derive_enrollment_server_identifier(&pk).unwrap();
+
+        // --- Case A: Enrollment ACCEPTED via Primary h2c (`PrimaryIngressOutbound`) ---
+        let srv_cfg = TlsMirrorConfig {
+            primary_key: pk.clone(),
+            connection_enrolment: Some(EnrollmentConfig {
+                primary_ingress_outbound: "mirror-enroll-in".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let srv_sc = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&srv_cfg)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let ln = internet::listen_stream(
+            Destination::tcp(Address::localhost_v4(), 0),
+            Some(&srv_sc),
+            &env,
+            &handle,
+            Arc::new(|mut stream, _meta| {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 12];
+                    if stream.read_exact(&mut buf).await.is_ok() {
+                        let _ = stream.write_all(&buf).await;
+                    }
+                });
+            }),
+        )
+        .await
+        .unwrap();
+        let srv_addr = ln.local_addr().unwrap();
+
+        let cli_cfg_ok = TlsMirrorConfig {
+            primary_key: pk.clone(),
+            connection_enrolment: Some(EnrollmentConfig {
+                primary_egress_outbound: "mirror-enroll-in".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cli_sc_ok = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&cli_cfg_ok)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (mut client, _) = internet::dial_stream(
+            &SessionContext::new(),
+            Destination::from_socket_addr(Network::Tcp, srv_addr),
+            Some(&cli_sc_ok),
+            &env,
+            &handle,
+        )
+        .await
+        .expect("enrolled carrier connection must succeed");
+
+        client.write_all(b"enrolled-ok!").await.unwrap();
+        let mut echoed = [0u8; 12];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"enrolled-ok!");
+        client.shutdown().await.unwrap();
+
+        // --- Case B: Enrollment REJECTED (confirmor queries an unrelated bootstrap server with 0 enrolled connections) ---
+        let decoy_cancel = CancellationToken::new();
+        let decoy_proc = Arc::new(enrollment::ServerEnrollmentProcessor::new(&pk).unwrap());
+        let decoy_srv_cfg = RttServerConfig {
+            round_tripper_server: Some(pack_any(&HttpRtServerConfig {
+                http: Some(HttpRtHttpConfig {
+                    path: "/confirm".into(),
+                    url_prefix: String::new(),
+                }),
+                no_decoding_session_tag: false,
+            })),
+            listen: "127.0.0.1:0".into(),
+        };
+        let decoy_addr = enrollment::start_roundtripper_bootstrap_server(
+            &decoy_srv_cfg,
+            decoy_proc,
+            decoy_cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        let bootstrap_cli_cfg = RttClientConfig {
+            round_tripper_client: Some(pack_any(&HttpRtClientConfig {
+                http: Some(HttpRtHttpConfig {
+                    path: "/confirm".into(),
+                    url_prefix: format!("http://{decoy_addr}"),
+                }),
+                allow_http: true,
+                h2_pool_size: 1,
+            })),
+            security_config: None,
+            dest: decoy_addr.to_string(),
+            outbound_tag: String::new(),
+            server_identity: sid.to_vec(),
+        };
+        let bootstrap_link = enrollment::link_from_any(&pack_any(&bootstrap_cli_cfg));
+
+        // Primary fails (non-existent outbound) -> falls back to decoy bootstrap -> enrolled: false -> rejected!
+        let cli_cfg_reject = TlsMirrorConfig {
+            primary_key: pk.clone(),
+            connection_enrolment: Some(EnrollmentConfig {
+                primary_egress_outbound: "nonexistent-primary".into(),
+                bootstrap_egress_url: vec![bootstrap_link],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cli_sc_reject = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&cli_cfg_reject)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let reject_res = internet::dial_stream(
+            &SessionContext::new(),
+            Destination::from_socket_addr(Network::Tcp, srv_addr),
+            Some(&cli_sc_reject),
+            &env,
+            &handle,
+        )
+        .await;
+        let err_msg = match reject_res {
+            Ok(_) => panic!("unenrolled carrier connection must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err_msg.contains("rejected"),
+            "unexpected rejection error: {err_msg}"
+        );
+
+        decoy_cancel.cancel();
+        ln.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_tlsmirror_dial_stream_loopback_recursion_guard() {
+        use v2ray_proto::v2ray::core::transport::internet::tlsmirror::mirrorenrollment::Config as EnrollmentConfig;
+
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        let pk = vec![0xABu8; 32];
+        let sid = enrollment::derive_enrollment_server_identifier(&pk).unwrap();
+        let cfg = TlsMirrorConfig {
+            primary_key: pk,
+            connection_enrolment: Some(EnrollmentConfig::default()),
+            ..Default::default()
+        };
+        let sc = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&cfg)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut loop_ctx = SessionContext::new();
+        enrollment::set_loopback_protection(&mut loop_ctx, &sid);
+
+        let res = internet::dial_stream(
+            &loop_ctx,
+            Destination::tcp(Address::localhost_v4(), 1),
+            Some(&sc),
+            &env,
+            &inst.handle(),
+        )
+        .await;
+        let err = match res {
+            Ok(_) => panic!("dial_stream must reject self-loopback context"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("loopback protection"),
+            "expected loopback protection error, got: {err}"
+        );
     }
 }

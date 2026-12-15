@@ -1,41 +1,37 @@
 # `v2-core` 开发期未决设计项与人工确认清单（`dev_todo.md`）
 
-> **当前状态**：**Step 3 已完成人工确认**（2026-12-14：全部 12 项均确认采用 **Option A**，含 `DEV-12` 在 Step 4 合并纯 Rust QUIC Crypto 适配器）  
+> **当前状态**：**全部 12 项已完成闭环**（2026-12-15 增量升级：按用户“都做一下”确认，将 `DEV-01`、`DEV-02`、`DEV-03` 全部升级为**完整 Go 线级互通 Option B**，其余 9 项维持 Option A）  
 > **对标基准**：`v2fly/v2ray-core` v5.57.2（Commit `1d5839f`）与 `sysiphus27/v2-doc/{design,analyze}/`  
-> **当前构建与自测状态**：全 Workspace 14 个 Crate、100% 纯 Rust（零 `ring`/`aws-lc-rs`/`OpenSSL`/`BoringSSL` C 密码依赖），`cargo test --workspace` **172 / 172 全部通过（0 失败）**。
+> **当前构建与自测状态**：全 Workspace 14 个 Crate + 仓库内最小化 `patches/rustls` 补丁、100% 纯 Rust（零 `ring`/`aws-lc-rs`/`OpenSSL`/`BoringSSL` C 密码依赖），`cargo test --workspace` **284 / 284 全部通过（0 失败，0 警告）**，Linux 真机客户端-服务端及 Rust↔Go v5.57.2 联调 **74 / 74 全部通过**。
 >
-> **人工确认说明**：以下 12 项均为子 Agent 严格对照 Go 原版源码实现时暴露出的真实权衡点（如“修复 Go 原版 Bug vs 严格复现 Go 历史行为”、“纯 Rust 零分叉 vs 跨端线协议全量互通”、“Linux 非 root 降级策略”等）。目前各项均已按**推荐默认值（Option A）**落盘并通过自测；请逐项确认采用 **Option A** 或 **Option B**，确认后主 Agent 将落盘调整并进入 Step 4 全量深度 Code Review（生成 `review_todo.md`）。
+> **人工确认说明**：以下 12 项为开发期对照 Go 原版源码识别的真实权衡点，现已全部按确认结论落地并通过单元测试与真机 Rust↔Go 互通验证。
 
 ---
 
 ## 一、 安全传输与线协议互通边界（4 项）
 
-### [x] `DEV-01`：`uTLS` 浏览器指纹伪装 —— 上游纯安全 `rustls` vs 仓库内 `rustls` 补丁分叉
-- **Rust 位置**：[`crates/v2ray-transport/src/utls/mod.rs:380-496`](crates/v2ray-transport/src/utls/mod.rs)
+### [x] `DEV-01`：`uTLS` 浏览器指纹伪装 —— **已升级完成 Option B（线级 `ClientHello` 逐字节定制）**
+- **Rust 位置**：[`patches/rustls/`](patches/rustls)、[`crates/v2ray-transport/src/utls/customizer.rs`](crates/v2ray-transport/src/utls/customizer.rs)、[`crates/v2ray-transport/src/utls/mod.rs`](crates/v2ray-transport/src/utls/mod.rs)
 - **Go 基准位置**：`transport/internet/tls/utls/utls.go:42-174`
-- **分歧与权衡**：
-  - 上游 `rustls 0.23` 内部封装了 `ClientHello` 扩展序列化逻辑：密码套件顺序、`noSNI`（隐藏 Wire SNI 但保留 X.509 SAN 校验）、`ForcedAlpn`、纯 Rust RFC 8879 Brotli/Zlib 证书解压均已原生生效，且已建模 38 种浏览器指纹及 Chromium >= 122 双 ALPS (`0x4469`/`0x44cd`) 同步与 PSK 置尾规则；但 stock `rustls` 不会在线上逐字节发送原始 GREASE (`0x0a0a`)、512B Padding (`0x0015`) 与 ALPS 扩展字节。
-- **待确认选项**：
-  - **Option A（当前默认）**：维持 100% 上游无分叉 `rustls` + `rustls-rustcrypto` + `ClientHelloSpec` 引擎，零长期维护分叉成本。
-  - **Option B**：在 `patches/v2ray-rustls-utls` 维护 `rustls` 补丁分叉，注入 `ClientHelloWireCustomizer` 以在线上逐字节发射 GREASE / Padding / ALPS，达成严格 JA3/JA4 指纹对齐。
+- **落地结果**：
+  - 在 `patches/rustls`（`rustls 0.23.49` 纯 Rust 最小补丁，通过 `[patch.crates-io]` 接入，零 C 依赖）新增 `ClientHelloCustomizer` 钩子、证书 `SCT (0x0012)` 解析与 TLS 1.3 客户端 `ALPS (0x4469/0x44cd)` 回显 `EncryptedExtensions` 发射；
+  - `UtlsClientHelloCustomizer` + `FirefoxKeyShareSelector` 在 PSK Binder 与 Transcript Hash 之前完成线级 `ClientHello` 重写：RFC 8701 确定性 GREASE（CH1/HRR CH2 一致）、512B BoringSSL Padding（`0x0015` 严格位于 PSK 前）、ALPS（`0x4469`/`0x44cd`）、SCT（`0x0012`）、RFC 9849 ECH GREASE（`0xfe0d`）、`RenegotiationInfo (0xff01)`、Chrome 106+ 扩展乱序、Firefox 双 KeyShare（`[X25519, secp256r1]`）、HRR CH2 无 GREASE KeyShare 合规与 `PreSharedKey (0x0029)` 严格置尾；
+  - 已通过实机抓包 + 官方 Go TLS 服务端联调（`chrome_auto`、`firefox_auto`、`safari_auto`、`randomized`、`noSNI` **5/5 PASS**）。
 
-### [x] `DEV-02`：纯 Rust `DTLS 1.2 PSK` 握手范围 —— 自研紧凑 PSK 握手 vs 完整 RFC 4279 多往返握手
-- **Rust 位置**：[`crates/v2ray-transport/src/dtls/mod.rs:308-358`](crates/v2ray-transport/src/dtls/mod.rs)
-- **Go 基准位置**：`transport/internet/dtls/{dialer,listener}.go`（依赖 `pion/dtls/v2`）
-- **分歧与权衡**：
-  - 当前已完整实现 RFC 6347 13B DTLS 1.2 记录层（`PSK_AES_128_GCM_SHA256` / `PSK_CHACHA20_POLY1305_SHA256`）、滑动窗口反重放与 4 元组 `dtlsClientHelloFingerprint` 重连秒级替换；Epoch-0 握手采用紧凑双往返 PSK HMAC/HKDF-SHA256（`v2-core <-> v2-core` 完全互通），但尚未实现与 Go `pion/dtls` 逐帧互通的完整 RFC 4279/5246 6-flight TLS 1.2 PRF 握手。
-- **待确认选项**：
-  - **Option A（当前默认）**：保持轻量纯 Rust DTLS 1.2 PSK 握手（适用于 `v2-core` 双端互通，代码精简零额外依赖）。
-  - **Option B**：在 `v2ray-transport::dtls` 内补齐完整 RFC 4279/5246 `HelloVerifyRequest` + `ServerHelloDone` + `ClientKeyExchange` + `ChangeCipherSpec` + `Finished` 状态机，以直接与 Go `v2ray-core` DTLS 节点跨端互通。
+### [x] `DEV-02`：纯 Rust `DTLS 1.2 PSK` 握手范围 —— **已升级完成 Option B（完整 `pion/dtls/v3` 6-Flight + 全三套件 + RRPIT 13 项 Go 对齐）**
+- **Rust 位置**：[`crates/v2ray-transport/src/dtls/`](crates/v2ray-transport/src/dtls/mod.rs)（`crypto.rs`/`wire.rs`/`handshake.rs`/`mod.rs`）、[`crates/v2ray-transport/src/rrpit/`](crates/v2ray-transport/src/rrpit/mod.rs)（`wire.rs`/`lane.rs`/`smux.rs`/`mod.rs`）
+- **Go 基准位置**：`transport/internet/dtls/{dialer,listener}.go`（`pion/dtls/v3@v3.1.16`）、`transport/internet/rrpit/`
+- **落地结果**：
+  - 完整实现 RFC 6347 / `pion/dtls/v3` 6-Flight DTLS 1.2 PSK 握手（`HVR` 20B Cookie、CH1/CH2 同体校验、分片重组/指数退避重传、EMS 与遗留 MS 回退、`P_SHA256` PRF、ClientKeyExchange `psk_identity` 透传、4 元组 `dtlsClientHelloFingerprint` 秒级替换），完整支持全部 3 套密码套件：`0xC037`（`TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256`，纯 Rust AES-128-CBC + X25519/P-256/P-384）、`0x00A8`（`TLS_PSK_WITH_AES_128_GCM_SHA256`）、`0xCCAB`（`TLS_PSK_WITH_CHACHA20_POLY1305_SHA256` RFC 7905 隐式 Nonce）；
+  - 同步对齐 RRPIT 全部 13 项 Go 线级差异（21B `"RRPT\x01"||session_id`、默认 `0xC037`、空密码保留 `b""`、独立 Interactive/Background 双通道会话、`packetToStream` 8B `streamFrameSeq` 与批处理、`shard_size=1200` + `Al=1` + Repair Offset `0`、`smux` v1/v2 `UPD`/`NOP`、全 TX 通道控制洪泛与对端 `channel_id` 学习）；
+  - 已通过 DTLS 全三套件（`RS↔RS`/`RS→GO`/`GO(pion/dtls/v3)→RS` **9/9 PASS**）与 RRPIT `smux v1/v2`（`RS↔RS`/`RS→GO`/`GO→RS` **6/6 PASS**）真机跨端互通验证。
 
-### [x] `DEV-03`：第三方无规范协议 `VLite`（`xiaokangwang/VLite`）复刻边界
-- **Rust 位置**：[`crates/v2ray-proxy/src/vlite/mod.rs:1-100`](crates/v2ray-proxy/src/vlite/mod.rs)
-- **Go 基准位置**：`proxy/vlite/{inbound,outbound}/`（包装第三方个人仓库 `xiaokangwang/VLite`）
-- **分歧与权衡**：
-  - `xiaokangwang/VLite` 无正式 RFC 文档，且原版 Go 入站本身存在绕过 V2Ray 路由器的半成品局限。当前在 Cargo Feature `protocol-vlite` 门控下实现了纯 Rust `PacketArmor`（BLAKE2s 混淆 + 16B MAC + 握手掩码填充）+ `ChaCha20` 全包扰码 + `Reed-Solomon(4,2)` 33% 丢包恢复 FEC + 1024 滑动反重放 + 密钥轮换（支持 `PacketAddr` Full-Cone）。
-- **待确认选项**：
-  - **Option A（当前默认）**：保留当前 `protocol-vlite` 纯 Rust FEC/PacketArmor 实现（默认开启或设为可选 Feature），用于高丢包链路 `v2-core` 互通，不引入重型 SCTP 逆向。
-  - **Option B**：将 `protocol-vlite` 从默认 Feature 移除（设为 opt-in），或进一步逆向对齐 Go `xiaokangwang/VLite` 线格式（含自定义 SCTP/Stabilizer）。
+### [x] `DEV-03`：第三方无规范协议 `VLite`（`xiaokangwang/VLite`）复刻边界 —— **已升级完成 Option B（官方 7 层线协议全量互通）**
+- **Rust 位置**：[`crates/v2ray-proxy/src/vlite/`](crates/v2ray-proxy/src/vlite/mod.rs)（`masking.rs`/`siv.rs`/`udpuni.rs`/`dtls_layer.rs`/`fec.rs`/`sctp_layer.rs`/`protocol.rs`/`mod.rs`）
+- **Go 基准位置**：`proxy/vlite/{inbound,outbound}/` 与 `xiaokangwang/VLite`
+- **落地结果**：
+  - 使用 100% 纯 Rust（`dimpl`、`sctp-proto`、`reed-solomon-erasure`、`sha3` `CShake128`、`crc` `CRC_64_XZ`、`aes`）完整复刻官方 `xiaokangwang/VLite` 全部 7 层线协议：Layer 2 `ConstantXor`+`PolyXor`（精确 Go `math/rand` LFG）、Layer 3 `AES-256-SIV-CMAC`（精确 `siv-go` S2V 行为）+ `UdpUni` 124B 令牌 + 双向 `PacketArmor`、Layer 4 DTLS 1.2 `TLS_PSK_WITH_AES_128_CCM_8` + 强制 EMS（服务端基于 `dimpl`，客户端采用无 `use_srtp` 纯 Rust CCM-8 实现以兼容 Go `pion/dtls/v2`）、Layer 5 动态 RS FEC（80 项 `ParityLookupTable` / 35ms 分片 / `Seq==0` 直通）、Layer 6 `FilteredConn` + `sctp-proto`（Stream 0 UDP 控制 + Stream 1 `smux` v2 `NOP` 应答）、Layer 7 全部 9 类 UDP 全锥控制指令与通道快路径升级；
+  - 已通过 `Plain`、`Scramble`、`FEC`、`FullStack_Armor256` 全部 4 种模式双向 `RS↔RS`/`RS→GO`/`GO→RS` **12/12 PASS** 真机互通验证。
 
 ### [x] `DEV-04`：`Mux.Cool` 单子流调度失败隔离策略与 XUDP `global_id` 兼容
 - **Rust 位置**：[`crates/v2ray-common/src/mux/server.rs:195-217`](crates/v2ray-common/src/mux/server.rs)、[`crates/v2ray-common/src/mux/frame.rs:171-257`](crates/v2ray-common/src/mux/frame.rs)

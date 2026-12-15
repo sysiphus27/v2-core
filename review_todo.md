@@ -1,15 +1,15 @@
 # `v2-core` 全量 Code Review 问题与待确认清单（`review_todo.md`）
 
-> **审查与闭环阶段**：Step 4（主 Agent 全量 14 Crate 审计）$\rightarrow$ Step 5（人工确认决策：`REV-CONFIRM-01=A`、`REV-CONFIRM-02=B`、`REV-CONFIRM-03/04/05=A`）$\rightarrow$ **Step 6（全部 36 项 P0 + 18 项 P1 + 8 项 P2 + 深度重构修复完成，229/229 单元测试 + 37/37 Linux 客户端-服务端及 Rust↔Go 5.57.2 双向联调 100% 通过）**  
-> **前置确认基准**：已遵循 [`dev_todo.md`](./dev_todo.md) 全部 12 项已确认决策（均采用 Option A，含 `DEV-12` 合并纯 Rust QUIC Crypto 适配器）。  
+> **审查与闭环阶段**：Step 4（全量 14 Crate 审计）$\rightarrow$ Step 5（人工确认）$\rightarrow$ **Step 6 + 4 项深度 Go 互通扩展全量闭环（零遗留待实现项；284/284 单元测试 + 74/74 Linux 真机客户端-服务端及 Rust↔Go v5.57.2 双向联调 100% 通过）**  
+> **前置确认基准**：已完整落实 [`dev_todo.md`](./dev_todo.md) 全部 12 项决策，并将 `DEV-01`（uTLS 线级定制）、`DEV-02`（DTLS 1.2 PSK 6-Flight + RRPIT 13 项 Go 对齐）、`DEV-03`（VLite 官方 7 层线协议）全部升级至 **Option B 完整 Go 线级互通**，同时补齐 TLSMirror `mirrorenrollment` 与 `v2ray engineering tlsmirror-enrollment-link` CLI。  
 > **纯 Rust 零 C 依赖校验**：`cargo tree --edges normal | rg '(\bring\b|aws-lc|openssl|boring)'` 输出为空（**100% Pure Rust Verified**，0 compiler warnings，0 manifest warnings）。
 
 ### 审查总览与最终闭环状态
 
 | 审查维度 | 结论汇总 |
 | :--- | :--- |
-| **核心密码学与线格式基线（已逐比特核验通过）** | VMess AEAD（`CmdKey`、动态递归 `VmessNestedHmac`、AuthID、`18B Len` 在 `8B Nonce` 前、FNV-1a、响应 `SHA256[..16]`、ChaCha 双 MD5、`Shake128` 先 Padding 后 Mask、S2C `AuthenticatedLength` 怪癖、`CRC_64_XZ`）、VLESS、Trojan、经典 Shadowsocks、SS2022（BLAKE3 上下文、TCP vs UDP EIH、LE Nonce、`ct_eq` 回显 Salt）、SOCKS4/4a/5、WireGuard `Noise_IKpsk2`、WS vs HTTPUpgrade 0-RTT Base64 差异、mKCP 分片/加密格式、QUIC 单次 SHA256 混淆、TLS 级联 Merkle 链钉扎、UDS 108B 抽象填充、TLSMirror 96B PRK Expand-Only & XChaCha20 水印、QUIC Initial RFC 9001 嗅探器 —— **密码学与核心帧格式均逐比特对齐 Go 源码并完成真机跨端互通**。 |
-| **Review 修复闭环统计** | **5/5 确认项已按人工决策落盘**；**36/36 P0 缺陷已修复**；**18/18 P1 缺陷已修复**；**8/8 P2 工程卫生项已修复**；**Step 6 联调期间额外发现并修复 6 项真机互通细节**（Mux `v1.mux.cool:0` 端口兼容、Dokodemo `port=0` Commander API 兼容、Hysteria2 官方 HTTP/3 `/auth` 路径及移除触发 `quic-go/http3` 抢包的 `SETTINGS_H3_DATAGRAM(0x33)`、V4 TLS `allowInsecureIfPinnedPeerCertificate`、`auto` 格式检测防误落 Protobuf、V4 SS2022 `key` 别名）。 |
+| **核心密码学与线格式基线（已逐比特核验并实机跨端互通）** | VMess AEAD、VLESS、Trojan、Shadowsocks、SS2022、SOCKS4/4a/5、WireGuard `Noise_IKpsk2`、Hysteria2（HTTP/3 `/auth` + UDP 分片）、**VLite 官方 7 层协议（`ConstantXor`/`PolyXor` + `AES-256-SIV-CMAC` + `UdpUni`/`PacketArmor` + DTLS 1.2 CCM-8 + 动态 RS FEC + `FilteredConn`/`sctp-proto` + Layer 7 UDP 全锥控制）**、WS/HTTPUpgrade 0-RTT、gRPC `gun`、mKCP、QUIC、TLS Merkle 钉扎、**uTLS 线级 `ClientHello`（GREASE/512B Padding/ALPS/SCT/ECH GREASE/HRR CH2/Firefox 双 KeyShare）**、**DTLS 1.2 PSK（`pion/dtls/v3` 6-Flight 全三套件 `0xC037`/`0x00A8`/`0xCCAB`）**、**RRPIT（`packetToStream` + `smux` v1/v2 + RaptorQ `Al=1` + 通道洪泛）**、**TLSMirror + `mirrorenrollment`（HKDF-Expand-Only + h2c 主确认 + RoundTripper 正/反向 Bootstrap + CLI）** —— **全部完成真机 Rust ↔ Go v5.57.2 互通验证**。 |
+| **Review 修复与扩展闭环统计** | **5/5 确认项已闭环**；**36/36 P0 + 18/18 P1 + 8/8 P2 已修复**；**全部 4 项深度扩展（DTLS+RRPIT、TLSMirror `mirrorenrollment`、uTLS 线级定制、VLite 7 层协议）及 V5 JSON `IPOrDomain` 字符串反序列化对齐全部落地清零**。 |
 
 ---
 
@@ -18,12 +18,13 @@
 ### [x] `REV-CONFIRM-01`：本轮 Step 6 联调前的修复批次范围 —— **已确认并执行 Option A**
 - **执行结果**：全量修复全部 36 项 P0 + 18 项 P1 + 8 项 P2（含 `DEV-12` 合并纯 Rust QUIC Crypto 适配器、删除 `proxyman/mux.rs` / `packet_addr.rs` 与 `v2ray-proxy/common.rs` 重复实现）。
 
-### [x] `REV-CONFIRM-02`：三项高阶特性（`tlsmirror` / `rrpit` / `webrtc`）深度重构 —— **已确认并执行 Option B**
+### [x] `REV-CONFIRM-02`：高阶特性（`tlsmirror` / `rrpit` / `dtls` / `webrtc` / `utls` / `vlite`）深度实现 —— **全部遗留项已清零**
 - **执行结果**：
-  - `v2ray-transport::tlsmirror`：重构为真实 `tokio-rustls` 载体 TLS 握手承载与原站早 EOF 保活机制；
-  - `v2ray-transport::rrpit`：重构为多通道 DTLS 加密承载（复用 `crate::dtls`）+ 对齐 Go `rrpit` 线格式 + RaptorQ 丢包恢复；
-  - `v2ray-app-services::webrtc`：引入 100% 纯 Rust `str0m = "0.26"` + `dimpl = "0.9"`（`features = ["rust-crypto"]`），实现真实 ICE + SDP + DTLS + SCTP `"v2ray-webrtc"` DataChannel 建连与数据传输。
-  - **遗留说明（低优先级）**：`dtls` 当前采用单往返 PSK 协议（非 `pion/dtls` 完整多轮 DTLS 1.2 握手状态机），以及 `tlsmirror` 可选 `mirrorenrollment` 自动注册子协议，当前均已实现 `v2-core ↔ v2-core` 自洽加密与单元测试闭环，可按需在后续版本继续对接 Go `pion/dtls` / `mirrorenrollment`。
+  - `v2ray-transport::dtls` & `rrpit`：完整实现 `pion/dtls/v3` 6-Flight DTLS 1.2 PSK（`0xC037`/`0x00A8`/`0xCCAB`）与 RRPIT 全部 13 项 Go 线级对齐，真机 Rust↔Go 双向互通全绿；
+  - `v2ray-transport::tlsmirror` & `v2ray-cli`：完整实现 `mirrorenrollment`（HKDF-Expand-Only 派生、Enrollment Link 编解码、`ServerEnrollmentProcessor` + RAII 守卫、h2c 主确认 + `PrimaryIngressOutbound`、RoundTripper 正/反向 Bootstrap、环路保护、载体握手接入及 `v2ray engineering tlsmirror-enrollment-link` CLI），真机 Rust↔Go 双向互通与 CLI 互解码全绿；
+  - `patches/rustls` & `v2ray-transport::utls`：补齐线级 `ClientHello` 定制（GREASE/512B Padding/ALPS/SCT/ECH GREASE/HRR CH2/Firefox 双 KeyShare/PSK 置尾），抓包校验与 Go TLS 服务端联调全绿；
+  - `v2ray-proxy::vlite`：完整复刻官方 `xiaokangwang/VLite` 7 层线协议，4 种配置组合 Rust↔Go 双向联调全绿；
+  - `v2ray-app-services::webrtc`：100% 纯 Rust `str0m` + `dimpl` 实现真实 ICE + SDP + DTLS + SCTP `"v2ray-webrtc"` DataChannel。
 
 ### [x] `REV-CONFIRM-03`：`v2ray-cli` 参数、子命令与退出码 Go v5 兼容 —— **已确认并执行 Option A**
 - **执行结果**：补齐多 `-d` 目录加载、`.v5.json`/`.v5.jsonc` 自动识别、`V2RAY_LOCATION_CONFIG` 目录解析、`<exe_dir>`/XDG 资产兜底、点分环境变量、`tls certChainHash` 别名、`tls ping` 实测握手、`api bi/bo/addi/addo/rmi/rmo` 全量 gRPC 子命令及规范退出码（`run` 配置错退出码 `23`，其余子命令错误退出码 `1`）。
@@ -129,8 +130,15 @@
 
 ## 五、 Step 6 Linux 客户端-服务端与官方 Go `v2ray-core` v5.57.2 联调验证摘要
 
-- **单元测试全量门禁**：`cargo test --workspace` **229 / 229 PASS**（0 failed，0 compiler warnings，0 manifest warnings）；`cargo check -p v2ray-distro --no-default-features` **PASS**；`cargo tree --edges normal | rg '(\bring\b|aws-lc|openssl|boring)'` **空输出（100% Pure Rust）**。
-- **Linux 真机客户端-服务端 & Rust↔Go 5.57.2 双向联调矩阵**：**37 / 37 PASS（0 FAILED）**
-  - **Rust ↔ Rust（16/16 PASS）**：VMess AEAD + TCP（SOCKS5 TCP 64KiB 半关闭/UDP + HTTP CONNECT/GET）、VMess WS + 0-RTT（`?ed=2048`）、VMess HTTPUpgrade、VMess gRPC（`gun`）、VMess H2 + TLS（Merkle 证书链钉扎 + 错误钉扎强制拒绝）、VMess mKCP + Seed、VMess QUIC（纯 Rust Quinn + AES-128-GCM）、VMess Mux（5 并发 TCP + UDP）、VLESS + TLS + 2D Fallback + `v2ray tls ping`、Trojan + TLS（TCP + UDP）、Shadowsocks（`aes-256-gcm` & `chacha20-ietf-poly1305`，TCP + UDP）、Shadowsocks 2022（`2022-blake3-aes-256-gcm`，TCP + UDP）、Hysteria2（QUIC + TLS + Brutal，TCP + UDP）、Routing + Blackhole + Stats + Commander gRPC API（`statsquery`/`statssys`/`bi`/`bo`/`addi`/`rmi`/`log`）、V5 JSON（`.v5.json`）$\rightarrow$ `test` $\rightarrow$ `convert` $\rightarrow$ Protobuf `run` 端到端。
-  - **Rust 客户端 → Go v5.57.2 服务端（10/10 PASS）**：VMess TCP（TCP+UDP）、VMess WS、VMess gRPC（`gun`）、VMess mKCP+Seed、VLESS+TLS（TCP+UDP）、Trojan+TLS（TCP+UDP）、Shadowsocks `aes-256-gcm`（TCP+UDP）、VMess H2+TLS+Merkle Pin、VMess Mux（TCP+UDP）、Hysteria2（QUIC+TLS，TCP+UDP）。
-  - **Go v5.57.2 客户端 → Rust 服务端（11/11 PASS）**：VMess TCP（TCP+UDP）、VMess WS、VMess gRPC（`gun`）、VMess mKCP+Seed、VLESS+TLS（TCP+UDP）、Trojan+TLS（TCP+UDP）、Shadowsocks `aes-256-gcm`（TCP+UDP）、VMess H2+TLS+Merkle Pin、VMess Mux（TCP+UDP）、Hysteria2（QUIC+TLS，TCP+UDP）、Go（V5 JSON）→ Rust Shadowsocks 2022（TCP+UDP）。
+- **单元测试全量门禁**：`cargo test --workspace` **284 / 284 PASS**（0 failed，0 compiler warnings，0 manifest warnings）；`cargo check -p v2ray-distro --no-default-features` **PASS**；`cargo tree --edges normal | rg '(\bring\b|aws-lc|openssl|boring)'` **空输出（100% Pure Rust）**。
+- **Linux 真机客户端-服务端 & Rust↔Go v5.57.2 双向联调矩阵**：**74 / 74 PASS（0 FAILED）**
+  - **基础核心协议与传输矩阵（37/37 PASS）**：
+    - **Rust ↔ Rust（16/16 PASS）**：VMess AEAD + TCP（SOCKS5 TCP 64KiB 半关闭/UDP + HTTP CONNECT/GET）、VMess WS + 0-RTT（`?ed=2048`）、VMess HTTPUpgrade、VMess gRPC（`gun`）、VMess H2 + TLS（Merkle 证书链钉扎 + 错误钉扎强制拒绝）、VMess mKCP + Seed、VMess QUIC（纯 Rust Quinn + AES-128-GCM）、VMess Mux（5 并发 TCP + UDP）、VLESS + TLS + 2D Fallback + `v2ray tls ping`、Trojan + TLS（TCP + UDP）、Shadowsocks（`aes-256-gcm` & `chacha20-ietf-poly1305`，TCP + UDP）、Shadowsocks 2022（`2022-blake3-aes-256-gcm`，TCP + UDP）、Hysteria2（QUIC + TLS + Brutal，TCP + UDP）、Routing + Blackhole + Stats + Commander gRPC API（`statsquery`/`statssys`/`bi`/`bo`/`addi`/`rmi`/`log`）、V5 JSON（`.v5.json`）$\rightarrow$ `test` $\rightarrow$ `convert` $\rightarrow$ Protobuf `run` 端到端。
+    - **Rust 客户端 → Go v5.57.2 服务端（10/10 PASS）**：VMess TCP（TCP+UDP）、VMess WS、VMess gRPC（`gun`）、VMess mKCP+Seed、VLESS+TLS（TCP+UDP）、Trojan+TLS（TCP+UDP）、Shadowsocks `aes-256-gcm`（TCP+UDP）、VMess H2+TLS+Merkle Pin、VMess Mux（TCP+UDP）、Hysteria2（QUIC+TLS，TCP+UDP）。
+    - **Go v5.57.2 客户端 → Rust 服务端（11/11 PASS）**：VMess TCP（TCP+UDP）、VMess WS、VMess gRPC（`gun`）、VMess mKCP+Seed、VLESS+TLS（TCP+UDP）、Trojan+TLS（TCP+UDP）、Shadowsocks `aes-256-gcm`（TCP+UDP）、VMess H2+TLS+Merkle Pin、VMess Mux（TCP+UDP）、Hysteria2（QUIC+TLS，TCP+UDP）、Go（V5 JSON）→ Rust Shadowsocks 2022（TCP+UDP）。
+  - **4 项深度 Go 线级互通扩展矩阵（37/37 PASS）**：
+    - **DTLS 1.2 PSK 全三套件（9/9 PASS）**：`ECDHE_PSK_AES_128_CBC_SHA256 (0xC037)`、`PSK_AES_128_GCM_SHA256 (0x00A8)`、`PSK_CHACHA20_POLY1305_SHA256 (0xCCAB)` 分别完成 `RS↔RS`、`RS→GO`（官方 `/tmp/v2ray-go` DTLS 服务端）与 `GO(pion/dtls/v3@v3.1.16)→RS` 双向 32KiB 实测。
+    - **RRPIT over DTLS（6/6 PASS）**：`smux v1` 与 `smux v2` 分别完成 `RS↔RS`、`RS→GO`、`GO→RS` 双向 32KiB 实测。
+    - **uTLS 线级 `ClientHello`（5/5 PASS）**：`chrome_auto`、`firefox_auto`、`safari_auto`、`randomized`、`chrome_auto + noSNI` 对接官方 Go TLS 服务端并经实时 TCP 抓包逐字节校验 GREASE、ALPS（`0x44cd`）、SCT（`0x0012`）、ECH GREASE（`0xfe0d`）、`RenegotiationInfo (0xff01)`、`CompressCertificate (0x001b)`、Firefox 双 KeyShare 与无 SNI。
+    - **TLSMirror + `mirrorenrollment`（5/5 PASS）**：Rust ↔ Go `engineering tlsmirror-enrollment-link` CLI 双向交叉编解码互通、`RS↔RS`/`RS→GO`/`GO→RS` 真实 TLS 1.3 原站载体 + Bootstrap RoundTripper 认证全链路通行、错误密钥自动拒绝。
+    - **VLite `vliteu` 官方 7 层协议（12/12 PASS）**：`Plain`、`Scramble`、`FEC`、`FullStack_Armor256`（`scramblePacket + enableFec + enableStabilization + enableRenegotiation + handshakeMaskingPaddingSize=256`）全部 4 种组合分别完成 `RS↔RS`、`RS→GO`、`GO→RS` 双向 SOCKS5 UDP Full-Cone 实测。

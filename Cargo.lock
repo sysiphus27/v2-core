@@ -2912,8 +2912,6 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
  "rustls-pki-types",
@@ -4208,6 +4206,7 @@ dependencies = [
  "hex",
  "p256 0.13.2",
  "prost",
+ "prost-types",
  "rand 0.8.8",
  "serde_json",
  "sha2 0.10.9",
@@ -4355,6 +4354,7 @@ dependencies = [
  "crc",
  "crc32fast",
  "dashmap",
+ "dimpl",
  "etherparse",
  "futures",
  "h2",
@@ -4380,6 +4380,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-rustcrypto",
+ "sctp-proto",
  "sha1",
  "sha2 0.10.9",
  "sha3",

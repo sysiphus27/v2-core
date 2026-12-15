@@ -2,20 +2,23 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use der::pem::{LineEnding, PemLabel};
-use prost::Message as _;
+use prost::{Message as _, Name as _};
+use prost_types::Any as ProtoAny;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use v2ray_common::{ConnectionMeta, V2Error, V2Result};
+use v2ray_conf::geodata::StandardGeoLoader;
 use v2ray_conf::merge::{merge_documents, MergeInputFormat};
 use v2ray_conf::v4::compile_v4_value;
+use v2ray_conf::v5::{V5CompileContext, V5ImplementationRegistry};
 use v2ray_core::{
     ComponentRegistry, FileSystemCapability, Instance, InstanceHandle, SandboxedFileSystem,
     SecurityEngine, TransportEnv,
 };
 use v2ray_distro::build_standard_distro;
-use v2ray_proto::pack_any;
 use v2ray_proto::v2ray::core::app::log::command::logger_service_client::LoggerServiceClient;
 use v2ray_proto::v2ray::core::app::log::command::RestartLoggerRequest;
 use v2ray_proto::v2ray::core::app::proxyman::command::handler_service_client::HandlerServiceClient;
@@ -30,10 +33,30 @@ use v2ray_proto::v2ray::core::app::stats::command::stats_service_client::StatsSe
 use v2ray_proto::v2ray::core::app::stats::command::{
     GetStatsRequest, QueryStatsRequest, SysStatsRequest,
 };
-use v2ray_proto::v2ray::core::transport::internet::tls::Config as TlsProtoConfig;
+use v2ray_proto::v2ray::core::transport::internet::{
+    request::roundtripper::httprt::{
+        ClientConfig as HttpRtClientConfig, ServerConfig as HttpRtServerConfig,
+    },
+    tls::{
+        certificate::Usage as TlsCertUsage, config::TlsVersion as ProtoTlsVersion,
+        utls::{Config as UtlsProtoConfig, ForcedAlpn as UtlsForcedAlpn},
+        Config as TlsProtoConfig,
+    },
+    tlsmirror::mirrorenrollment::{
+        roundtripperenrollmentconfirmation::{
+            ClientConfig as RttEnrollClientConfig, ServerConfig as RttEnrollServerConfig,
+            ServerInverseRoleConfig as RttEnrollServerInverseRoleConfig,
+        },
+        Config as MirrorEnrollmentProtoConfig,
+    },
+};
 use v2ray_proto::v2ray::core::Config as MasterConfig;
+use v2ray_proto::{pack_any, strip_type_url};
 use v2ray_transport::tls::{
     calculate_pem_cert_chain_sha256_hash, generate_self_signed_p256_cert, TlsSecurityEngine,
+};
+use v2ray_transport::tlsmirror::enrollment::{
+    any_from_link as tlsmirror_any_from_link, link_from_any as tlsmirror_link_from_any,
 };
 use walkdir::WalkDir;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -121,6 +144,28 @@ pub enum Commands {
     Api {
         #[command(subcommand)]
         action: ApiSubcommand,
+    },
+    /// Engineering & low-level protocol utility subcommands
+    Engineering {
+        #[command(subcommand)]
+        action: EngineeringSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EngineeringSubcommand {
+    /// Convert TLSMirror enrollment configuration between Protobuf JSON and data URL link
+    #[command(name = "tlsmirror-enrollment-link")]
+    TlsmirrorEnrollmentLink {
+        /// Input file path (optional, defaults to stdin)
+        #[arg(short = 'c', long = "config")]
+        input: Option<String>,
+        /// Output file path (optional, defaults to stdout)
+        #[arg(short = 'o', long = "output")]
+        output: Option<String>,
+        /// Conversion mode: 'link' (JSON -> data URL) or 'json' (data URL -> JSON)
+        #[arg(long = "mode", default_value = "link")]
+        mode: String,
     },
 }
 
@@ -530,6 +575,480 @@ async fn run_tls_ping(domain: &str, ip_override: Option<&str>, port: u16) -> V2R
     Ok(())
 }
 
+/// Normalize Go `flag`-style single-dash multi-char options (such as `-mode link` / `-mode=json`
+/// under `v2ray engineering tlsmirror-enrollment-link`) so both Go and GNU flag syntaxes work.
+pub fn normalize_go_cli_args<I, S>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let is_enrollment_link_cmd = raw
+        .iter()
+        .any(|a| a.to_str() == Some("tlsmirror-enrollment-link"));
+    if !is_enrollment_link_cmd {
+        return raw;
+    }
+    raw.into_iter()
+        .map(|arg| match arg.to_str() {
+            Some("-mode") => OsString::from("--mode"),
+            Some(s) if s.starts_with("-mode=") => OsString::from(format!("--{}", &s[1..])),
+            _ => arg,
+        })
+        .collect()
+}
+
+fn protojson_to_any(
+    input: &[u8],
+    fs: Option<&dyn FileSystemCapability>,
+) -> V2Result<ProtoAny> {
+    let val: serde_json::Value = serde_json::from_slice(input)
+        .map_err(|e| V2Error::config(format!("invalid JSON input for google.protobuf.Any: {e}")))?;
+    let serde_json::Value::Object(mut map) = val else {
+        return Err(V2Error::config(
+            "google.protobuf.Any JSON representation must be a JSON object",
+        ));
+    };
+
+    if map.is_empty() {
+        return Ok(ProtoAny::default());
+    }
+
+    if let Some(at_type_val) = map.remove("@type") {
+        let raw_type_url = at_type_val
+            .as_str()
+            .ok_or_else(|| V2Error::config("`@type` in google.protobuf.Any JSON must be a string"))?
+            .to_owned();
+        let bare = strip_type_url(&raw_type_url);
+        if bare.is_empty() {
+            return Err(V2Error::config("empty `@type` in google.protobuf.Any JSON"));
+        }
+
+        let reg = V5ImplementationRegistry::global()?;
+        let geo = StandardGeoLoader::new();
+        let ctx = V5CompileContext::new(false, fs, &geo);
+        let body_bytes = serde_json::to_vec(&serde_json::Value::Object(map.clone()))
+            .map_err(|e| V2Error::config(format!("failed to serialize Any body JSON: {e}")))?;
+        match reg.load_by_alias(&ctx, "", &format!("#{bare}"), &body_bytes) {
+            Ok(mut any) => {
+                // Preserve exact `@type` URL string from input (matching Go `protojson.Unmarshal`).
+                any.type_url = raw_type_url;
+                return Ok(any);
+            }
+            Err(V2Error::NotFound(_)) => {
+                // Fallback for unknown/custom test message types carrying base64 `"value"`.
+                if let Some(raw_val_b64) = map.get("value").and_then(|v| v.as_str()) {
+                    let bytes = BASE64_STD.decode(raw_val_b64).map_err(|e| {
+                        V2Error::config(format!(
+                            "invalid base64 `value` for unknown Any type `{raw_type_url}`: {e}"
+                        ))
+                    })?;
+                    return Ok(ProtoAny {
+                        type_url: raw_type_url,
+                        value: bytes,
+                    });
+                }
+                return Err(V2Error::NotFound(format!(
+                    "unknown protobuf message `{bare}` in DescriptorPool"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Raw Any struct fallback: `{ "typeUrl" | "type_url": "...", "value": "<base64>" }`
+    if let Some(tu) = map
+        .get("typeUrl")
+        .or_else(|| map.get("type_url"))
+        .and_then(|v| v.as_str())
+    {
+        let value = match map.get("value").and_then(|v| v.as_str()) {
+            Some(b64) if !b64.is_empty() => BASE64_STD.decode(b64).map_err(|e| {
+                V2Error::config(format!("invalid base64 `value` in raw Any JSON: {e}"))
+            })?,
+            _ => Vec::new(),
+        };
+        return Ok(ProtoAny {
+            type_url: tu.to_owned(),
+            value,
+        });
+    }
+
+    Err(V2Error::config(
+        "google.protobuf.Any JSON must include `@type` field",
+    ))
+}
+
+fn tls_config_to_protojson_map(
+    cfg: &TlsProtoConfig,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if cfg.allow_insecure {
+        map.insert("allowInsecure".into(), serde_json::Value::Bool(true));
+    }
+    if !cfg.certificate.is_empty() {
+        let certs: Vec<serde_json::Value> = cfg
+            .certificate
+            .iter()
+            .map(|c| {
+                let mut cm = serde_json::Map::new();
+                if !c.certificate.is_empty() {
+                    cm.insert(
+                        "certificate".into(),
+                        serde_json::Value::String(BASE64_STD.encode(&c.certificate)),
+                    );
+                }
+                if !c.key.is_empty() {
+                    cm.insert(
+                        "key".into(),
+                        serde_json::Value::String(BASE64_STD.encode(&c.key)),
+                    );
+                }
+                if c.usage != 0 {
+                    if let Ok(u) = TlsCertUsage::try_from(c.usage) {
+                        cm.insert(
+                            "usage".into(),
+                            serde_json::Value::String(u.as_str_name().to_owned()),
+                        );
+                    }
+                }
+                if !c.certificate_file.is_empty() {
+                    cm.insert(
+                        "certificateFile".into(),
+                        serde_json::Value::String(c.certificate_file.clone()),
+                    );
+                }
+                if !c.key_file.is_empty() {
+                    cm.insert(
+                        "keyFile".into(),
+                        serde_json::Value::String(c.key_file.clone()),
+                    );
+                }
+                serde_json::Value::Object(cm)
+            })
+            .collect();
+        map.insert("certificate".into(), serde_json::Value::Array(certs));
+    }
+    if !cfg.server_name.is_empty() {
+        map.insert(
+            "serverName".into(),
+            serde_json::Value::String(cfg.server_name.clone()),
+        );
+    }
+    if !cfg.next_protocol.is_empty() {
+        map.insert(
+            "nextProtocol".into(),
+            serde_json::Value::Array(
+                cfg.next_protocol
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if cfg.enable_session_resumption {
+        map.insert(
+            "enableSessionResumption".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if cfg.disable_system_root {
+        map.insert("disableSystemRoot".into(), serde_json::Value::Bool(true));
+    }
+    if !cfg.pinned_peer_certificate_chain_sha256.is_empty() {
+        map.insert(
+            "pinnedPeerCertificateChainSha256".into(),
+            serde_json::Value::Array(
+                cfg.pinned_peer_certificate_chain_sha256
+                    .iter()
+                    .map(|h| serde_json::Value::String(BASE64_STD.encode(h)))
+                    .collect(),
+            ),
+        );
+    }
+    if cfg.verify_client_certificate {
+        map.insert(
+            "verifyClientCertificate".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if cfg.min_version != 0 {
+        if let Ok(v) = ProtoTlsVersion::try_from(cfg.min_version) {
+            map.insert(
+                "minVersion".into(),
+                serde_json::Value::String(v.as_str_name().to_owned()),
+            );
+        }
+    }
+    if cfg.max_version != 0 {
+        if let Ok(v) = ProtoTlsVersion::try_from(cfg.max_version) {
+            map.insert(
+                "maxVersion".into(),
+                serde_json::Value::String(v.as_str_name().to_owned()),
+            );
+        }
+    }
+    if cfg.allow_insecure_if_pinned_peer_certificate {
+        map.insert(
+            "allowInsecureIfPinnedPeerCertificate".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if !cfg.ech_config.is_empty() {
+        map.insert(
+            "echConfig".into(),
+            serde_json::Value::String(BASE64_STD.encode(&cfg.ech_config)),
+        );
+    }
+    if !cfg.ech_do_hserver.is_empty() {
+        map.insert(
+            "echDoHserver".into(),
+            serde_json::Value::String(cfg.ech_do_hserver.clone()),
+        );
+    }
+    if !cfg.ech_query_domain.is_empty() {
+        map.insert(
+            "echQueryDomain".into(),
+            serde_json::Value::String(cfg.ech_query_domain.clone()),
+        );
+    }
+    if !cfg.ciphersuites.is_empty() {
+        map.insert(
+            "ciphersuites".into(),
+            serde_json::Value::Array(
+                cfg.ciphersuites
+                    .iter()
+                    .map(|&cs| serde_json::Value::from(cs))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn proto_any_to_protojson(any: &ProtoAny) -> V2Result<serde_json::Value> {
+    if any.type_url.is_empty() && any.value.is_empty() {
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "@type".into(),
+        serde_json::Value::String(any.type_url.clone()),
+    );
+    let bare = strip_type_url(&any.type_url);
+
+    if bare == RttEnrollClientConfig::full_name() {
+        let msg = RttEnrollClientConfig::decode(any.value.as_slice())?;
+        if let Some(ref rt) = msg.round_tripper_client {
+            map.insert("roundTripperClient".into(), proto_any_to_protojson(rt)?);
+        }
+        if let Some(ref sec) = msg.security_config {
+            map.insert("securityConfig".into(), proto_any_to_protojson(sec)?);
+        }
+        if !msg.dest.is_empty() {
+            map.insert("dest".into(), serde_json::Value::String(msg.dest));
+        }
+        if !msg.outbound_tag.is_empty() {
+            map.insert(
+                "outboundTag".into(),
+                serde_json::Value::String(msg.outbound_tag),
+            );
+        }
+        if !msg.server_identity.is_empty() {
+            map.insert(
+                "serverIdentity".into(),
+                serde_json::Value::String(BASE64_STD.encode(&msg.server_identity)),
+            );
+        }
+    } else if bare == RttEnrollServerInverseRoleConfig::full_name() {
+        let msg = RttEnrollServerInverseRoleConfig::decode(any.value.as_slice())?;
+        if let Some(ref rt) = msg.round_tripper_client {
+            map.insert("roundTripperClient".into(), proto_any_to_protojson(rt)?);
+        }
+        if let Some(ref sec) = msg.security_config {
+            map.insert("securityConfig".into(), proto_any_to_protojson(sec)?);
+        }
+        if !msg.dest.is_empty() {
+            map.insert("dest".into(), serde_json::Value::String(msg.dest));
+        }
+        if !msg.outbound_tag.is_empty() {
+            map.insert(
+                "outboundTag".into(),
+                serde_json::Value::String(msg.outbound_tag),
+            );
+        }
+        if !msg.server_identity.is_empty() {
+            map.insert(
+                "serverIdentity".into(),
+                serde_json::Value::String(BASE64_STD.encode(&msg.server_identity)),
+            );
+        }
+    } else if bare == RttEnrollServerConfig::full_name() {
+        let msg = RttEnrollServerConfig::decode(any.value.as_slice())?;
+        if let Some(ref rt) = msg.round_tripper_server {
+            map.insert("roundTripperServer".into(), proto_any_to_protojson(rt)?);
+        }
+        if !msg.listen.is_empty() {
+            map.insert("listen".into(), serde_json::Value::String(msg.listen));
+        }
+    } else if bare == HttpRtClientConfig::full_name() {
+        let msg = HttpRtClientConfig::decode(any.value.as_slice())?;
+        if let Some(h) = msg.http {
+            let mut hm = serde_json::Map::new();
+            if !h.path.is_empty() {
+                hm.insert("path".into(), serde_json::Value::String(h.path));
+            }
+            if !h.url_prefix.is_empty() {
+                hm.insert("urlPrefix".into(), serde_json::Value::String(h.url_prefix));
+            }
+            map.insert("http".into(), serde_json::Value::Object(hm));
+        }
+        if msg.allow_http {
+            map.insert("allowHttp".into(), serde_json::Value::Bool(true));
+        }
+        if msg.h2_pool_size != 0 {
+            map.insert(
+                "h2PoolSize".into(),
+                serde_json::Value::from(msg.h2_pool_size),
+            );
+        }
+    } else if bare == HttpRtServerConfig::full_name() {
+        let msg = HttpRtServerConfig::decode(any.value.as_slice())?;
+        if let Some(h) = msg.http {
+            let mut hm = serde_json::Map::new();
+            if !h.path.is_empty() {
+                hm.insert("path".into(), serde_json::Value::String(h.path));
+            }
+            if !h.url_prefix.is_empty() {
+                hm.insert("urlPrefix".into(), serde_json::Value::String(h.url_prefix));
+            }
+            map.insert("http".into(), serde_json::Value::Object(hm));
+        }
+        if msg.no_decoding_session_tag {
+            map.insert("noDecodingSessionTag".into(), serde_json::Value::Bool(true));
+        }
+    } else if bare == MirrorEnrollmentProtoConfig::full_name() {
+        let msg = MirrorEnrollmentProtoConfig::decode(any.value.as_slice())?;
+        if !msg.primary_ingress_outbound.is_empty() {
+            map.insert(
+                "primaryIngressOutbound".into(),
+                serde_json::Value::String(msg.primary_ingress_outbound),
+            );
+        }
+        if !msg.primary_egress_outbound.is_empty() {
+            map.insert(
+                "primaryEgressOutbound".into(),
+                serde_json::Value::String(msg.primary_egress_outbound),
+            );
+        }
+        if !msg.bootstrap_ingress_url.is_empty() {
+            map.insert(
+                "bootstrapIngressUrl".into(),
+                serde_json::Value::Array(
+                    msg.bootstrap_ingress_url
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if !msg.bootstrap_egress_url.is_empty() {
+            map.insert(
+                "bootstrapEgressUrl".into(),
+                serde_json::Value::Array(
+                    msg.bootstrap_egress_url
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if !msg.bootstrap_ingress_config.is_empty() {
+            let mut arr = Vec::with_capacity(msg.bootstrap_ingress_config.len());
+            for item in &msg.bootstrap_ingress_config {
+                arr.push(proto_any_to_protojson(item)?);
+            }
+            map.insert(
+                "bootstrapIngressConfig".into(),
+                serde_json::Value::Array(arr),
+            );
+        }
+        if !msg.bootstrap_egress_config.is_empty() {
+            let mut arr = Vec::with_capacity(msg.bootstrap_egress_config.len());
+            for item in &msg.bootstrap_egress_config {
+                arr.push(proto_any_to_protojson(item)?);
+            }
+            map.insert("bootstrapEgressConfig".into(), serde_json::Value::Array(arr));
+        }
+        if !msg.bootstrap_egress_outbound.is_empty() {
+            map.insert(
+                "bootstrapEgressOutbound".into(),
+                serde_json::Value::String(msg.bootstrap_egress_outbound),
+            );
+        }
+    } else if bare == TlsProtoConfig::full_name() {
+        let msg = TlsProtoConfig::decode(any.value.as_slice())?;
+        tls_config_to_protojson_map(&msg, &mut map);
+    } else if bare == UtlsProtoConfig::full_name() {
+        let msg = UtlsProtoConfig::decode(any.value.as_slice())?;
+        if let Some(ref tc) = msg.tls_config {
+            let mut tm = serde_json::Map::new();
+            tls_config_to_protojson_map(tc, &mut tm);
+            map.insert("tlsConfig".into(), serde_json::Value::Object(tm));
+        }
+        if !msg.imitate.is_empty() {
+            map.insert("imitate".into(), serde_json::Value::String(msg.imitate));
+        }
+        if msg.no_sni {
+            map.insert("noSni".into(), serde_json::Value::Bool(true));
+        }
+        if msg.force_alpn != 0 {
+            if let Ok(fa) = UtlsForcedAlpn::try_from(msg.force_alpn) {
+                map.insert(
+                    "forceAlpn".into(),
+                    serde_json::Value::String(fa.as_str_name().to_owned()),
+                );
+            }
+        }
+    } else if !any.value.is_empty() {
+        map.insert(
+            "value".into(),
+            serde_json::Value::String(BASE64_STD.encode(&any.value)),
+        );
+    }
+
+    Ok(serde_json::Value::Object(map))
+}
+
+/// Core converter for `v2ray engineering tlsmirror-enrollment-link`
+/// (`transport/internet/tlsmirror/mirrorenrollment/clicommand/enrollmentlink_cli.go`).
+/// Produces exact output bytes with NO trailing newline in both `link` and `json` modes.
+pub fn convert_tlsmirror_enrollment_link(
+    input: &[u8],
+    mode: &str,
+    fs: Option<&dyn FileSystemCapability>,
+) -> V2Result<Vec<u8>> {
+    match mode {
+        "link" => {
+            let any = protojson_to_any(input, fs)?;
+            Ok(tlsmirror_link_from_any(&any).into_bytes())
+        }
+        "json" => {
+            let link = std::str::from_utf8(input).map_err(|e| {
+                V2Error::config(format!("enrollment link input is not valid UTF-8: {e}"))
+            })?;
+            let any = tlsmirror_any_from_link(link)?;
+            let json_val = proto_any_to_protojson(&any)?;
+            serde_json::to_vec(&json_val)
+                .map_err(|e| V2Error::config(format!("failed to serialize Any to JSON: {e}")))
+        }
+        other => Err(V2Error::config(format!(
+            "unknown tlsmirror-enrollment-link mode `{other}` (expected `link` or `json`)"
+        ))),
+    }
+}
+
 pub async fn run_cli() -> Result<(), CliExitError> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -538,7 +1057,7 @@ pub async fn run_cli() -> Result<(), CliExitError> {
         )
         .try_init();
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_go_cli_args(std::env::args_os()));
     let is_run_cmd = matches!(cli.command, Some(Commands::Run { .. }));
     let fail_code = if is_run_cmd {
         EXIT_CODE_RUN_FAILURE
@@ -646,6 +1165,32 @@ async fn run_cli_inner(cli: Cli) -> V2Result<()> {
             instance.close().await?;
         }
         Some(Commands::Api { action }) => run_api_command(action, &fs).await?,
+        Some(Commands::Engineering { action }) => match action {
+            EngineeringSubcommand::TlsmirrorEnrollmentLink {
+                input,
+                output,
+                mode,
+            } => {
+                let raw_in = if let Some(in_path) = input {
+                    std::fs::read(&in_path).map_err(|e| {
+                        V2Error::config(format!("failed to read input file `{in_path}`: {e}"))
+                    })?
+                } else {
+                    let mut buf = Vec::new();
+                    io::stdin().read_to_end(&mut buf)?;
+                    buf
+                };
+                let out_bytes =
+                    convert_tlsmirror_enrollment_link(&raw_in, &mode, Some(fs.as_ref()))?;
+                if let Some(out_path) = output {
+                    std::fs::write(&out_path, &out_bytes).map_err(|e| {
+                        V2Error::config(format!("failed to write output file `{out_path}`: {e}"))
+                    })?;
+                } else {
+                    io::stdout().write_all(&out_bytes)?;
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -982,6 +1527,163 @@ mod tests {
 
         let inst = Instance::new_with_fs(master, registry, fs).await.unwrap();
         inst.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_engineering_tlsmirror_enrollment_link_cli_roundtrip() {
+        // 1. Verify Go single-dash `-mode` and GNU `--mode` CLI flag parsing
+        let parsed_go = Cli::try_parse_from(normalize_go_cli_args([
+            "v2ray",
+            "engineering",
+            "tlsmirror-enrollment-link",
+            "-c",
+            "in.json",
+            "-o",
+            "out.link",
+            "-mode",
+            "link",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            parsed_go.command,
+            Some(Commands::Engineering {
+                action: EngineeringSubcommand::TlsmirrorEnrollmentLink {
+                    input: Some(ref i),
+                    output: Some(ref o),
+                    mode: ref m,
+                }
+            }) if i == "in.json" && o == "out.link" && m == "link"
+        ));
+
+        let parsed_eq = Cli::try_parse_from(normalize_go_cli_args([
+            "v2ray",
+            "engineering",
+            "tlsmirror-enrollment-link",
+            "-mode=json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            parsed_eq.command,
+            Some(Commands::Engineering {
+                action: EngineeringSubcommand::TlsmirrorEnrollmentLink {
+                    input: None,
+                    output: None,
+                    mode: ref m,
+                }
+            }) if m == "json"
+        ));
+
+        // 2. Full JSON -> link -> JSON -> link roundtrip for roundtripperenrollmentconfirmation.ClientConfig
+        let input_json = serde_json::json!({
+            "@type": "types.v2fly.org/v2ray.core.transport.internet.tlsmirror.mirrorenrollment.roundtripperenrollmentconfirmation.ClientConfig",
+            "roundTripperClient": {
+                "@type": "types.v2fly.org/v2ray.core.transport.internet.request.roundtripper.httprt.ClientConfig",
+                "http": {
+                    "path": "/enroll",
+                    "urlPrefix": "https://bootstrap.example.com"
+                },
+                "allowHttp": true,
+                "h2PoolSize": 2
+            },
+            "securityConfig": {
+                "@type": "types.v2fly.org/v2ray.core.transport.internet.tls.Config",
+                "serverName": "bootstrap.example.com",
+                "nextProtocol": ["h2", "http/1.1"]
+            },
+            "dest": "bootstrap.example.com:443",
+            "outboundTag": "direct",
+            "serverIdentity": BASE64_STD.encode([0x11u8; 16])
+        });
+        let input_bytes = serde_json::to_vec(&input_json).unwrap();
+
+        let link_bytes = convert_tlsmirror_enrollment_link(&input_bytes, "link", None).unwrap();
+        assert!(
+            !link_bytes.ends_with(b"\n"),
+            "link mode must NOT emit trailing newline"
+        );
+        let link_str = std::str::from_utf8(&link_bytes).unwrap();
+        assert!(link_str.starts_with("data:application/vnd.v2ray.tlsmirror-enrollment;base64,"));
+
+        let decoded_any = tlsmirror_any_from_link(link_str).unwrap();
+        assert_eq!(
+            decoded_any.type_url,
+            "types.v2fly.org/v2ray.core.transport.internet.tlsmirror.mirrorenrollment.roundtripperenrollmentconfirmation.ClientConfig"
+        );
+        let decoded_cfg = RttEnrollClientConfig::decode(decoded_any.value.as_slice()).unwrap();
+        assert_eq!(decoded_cfg.dest, "bootstrap.example.com:443");
+        assert_eq!(decoded_cfg.outbound_tag, "direct");
+        assert_eq!(decoded_cfg.server_identity, vec![0x11u8; 16]);
+
+        let json_bytes = convert_tlsmirror_enrollment_link(&link_bytes, "json", None).unwrap();
+        assert!(
+            !json_bytes.ends_with(b"\n"),
+            "json mode must NOT emit trailing newline"
+        );
+        let roundtripped_json: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(roundtripped_json["dest"], "bootstrap.example.com:443");
+        assert_eq!(roundtripped_json["outboundTag"], "direct");
+        assert_eq!(
+            roundtripped_json["serverIdentity"],
+            BASE64_STD.encode([0x11u8; 16])
+        );
+        assert_eq!(
+            roundtripped_json["roundTripperClient"]["http"]["path"],
+            "/enroll"
+        );
+        assert_eq!(
+            roundtripped_json["securityConfig"]["serverName"],
+            "bootstrap.example.com"
+        );
+
+        // Re-encode the JSON output back into a link and verify identical decoded Protobuf message!
+        let link_bytes_2 = convert_tlsmirror_enrollment_link(&json_bytes, "link", None).unwrap();
+        let decoded_any_2 =
+            tlsmirror_any_from_link(std::str::from_utf8(&link_bytes_2).unwrap()).unwrap();
+        let decoded_cfg_2 = RttEnrollClientConfig::decode(decoded_any_2.value.as_slice()).unwrap();
+        assert_eq!(decoded_cfg, decoded_cfg_2);
+
+        // 3. Verify file-to-file CLI execution via run_cli_inner
+        let dir = unique_tmp_dir("enroll_link");
+        let in_file = dir.join("in.json");
+        let link_file = dir.join("out.link");
+        let json_file = dir.join("out.json");
+        std::fs::write(&in_file, &input_bytes).unwrap();
+
+        let cli_to_link = Cli::try_parse_from(normalize_go_cli_args([
+            "v2ray",
+            "engineering",
+            "tlsmirror-enrollment-link",
+            "-c",
+            in_file.to_str().unwrap(),
+            "-o",
+            link_file.to_str().unwrap(),
+            "-mode",
+            "link",
+        ]))
+        .unwrap();
+        run_cli_inner(cli_to_link).await.unwrap();
+        assert_eq!(std::fs::read(&link_file).unwrap(), link_bytes);
+
+        let cli_to_json = Cli::try_parse_from(normalize_go_cli_args([
+            "v2ray",
+            "engineering",
+            "tlsmirror-enrollment-link",
+            "-c",
+            link_file.to_str().unwrap(),
+            "-o",
+            json_file.to_str().unwrap(),
+            "-mode",
+            "json",
+        ]))
+        .unwrap();
+        run_cli_inner(cli_to_json).await.unwrap();
+        assert_eq!(std::fs::read(&json_file).unwrap(), json_bytes);
+
+        // 4. Reject unknown mode and bad link
+        assert!(convert_tlsmirror_enrollment_link(&input_bytes, "yaml", None).is_err());
+        assert!(convert_tlsmirror_enrollment_link(b"not-a-link", "json", None).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

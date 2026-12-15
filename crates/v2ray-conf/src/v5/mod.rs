@@ -2,6 +2,8 @@ pub mod protoext_catalog;
 
 use crate::geodata::{default_geo_loader_from_env, GeoDataLoader};
 use crate::jsonc::strip_jsonc;
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine as _;
 use bytes::Bytes;
 use prost::Message;
 use prost_reflect::{
@@ -241,7 +243,14 @@ impl V5ImplementationRegistry {
             stripped.as_slice()
         };
 
-        let mut de = serde_json::Deserializer::from_slice(body);
+        let normalized_bytes = if let Ok(mut json_val) = serde_json::from_slice::<JsonValue>(body) {
+            normalize_v5_json_for_descriptor(&self.pool, &desc, &mut json_val);
+            serde_json::to_vec(&json_val).unwrap_or_else(|_| body.to_vec())
+        } else {
+            body.to_vec()
+        };
+
+        let mut de = serde_json::Deserializer::from_slice(&normalized_bytes);
         let opts = DeserializeOptions::new().deny_unknown_fields(true);
         let mut msg = DynamicMessage::deserialize_with_options(desc, &mut de, &opts).map_err(|e| {
             V2Error::config(format!(
@@ -525,6 +534,92 @@ fn parse_ip_bytes_go_compat(ip_text: &str) -> Bytes {
             None => Bytes::copy_from_slice(&v6.octets()),
         },
         Err(_) => Bytes::new(),
+    }
+}
+
+/// Mirrors Go `common/net/address.go:IPOrDomain.UnmarshalJSONPB`, rewriting JSON strings
+/// targeting `v2ray.core.common.net.IPOrDomain` (including inside nested messages, lists,
+/// maps, and `google.protobuf.Any`) into canonical Proto3 JSON `{"ip": ...}` / `{"domain": ...}`.
+fn normalize_v5_json_for_descriptor(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    val: &mut JsonValue,
+) {
+    if desc.full_name() == "v2ray.core.common.net.IPOrDomain" {
+        if let JsonValue::String(raw) = val {
+            let text = raw.trim().to_owned();
+            let ip_bytes = parse_ip_bytes_go_compat(&text);
+            let mut obj = serde_json::Map::new();
+            if !ip_bytes.is_empty() {
+                obj.insert("ip".to_owned(), JsonValue::String(B64_STD.encode(&ip_bytes)));
+            } else if !text.is_empty() {
+                obj.insert("domain".to_owned(), JsonValue::String(text));
+            }
+            *val = JsonValue::Object(obj);
+        }
+        return;
+    }
+
+    if desc.full_name() == "google.protobuf.Any" {
+        if let JsonValue::Object(map) = val {
+            if let Some(type_url) = map.get("@type").and_then(|v| v.as_str()).map(str::to_owned) {
+                let name = strip_type_url(&type_url);
+                if let Some(sub_desc) = pool.get_message_by_name(name) {
+                    for (k, v) in map.iter_mut() {
+                        if k == "@type" {
+                            continue;
+                        }
+                        if let Some(fd) = sub_desc
+                            .get_field_by_json_name(k)
+                            .or_else(|| sub_desc.get_field_by_name(k))
+                        {
+                            normalize_v5_json_field(pool, &fd, v);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let JsonValue::Object(map) = val {
+        for (k, v) in map.iter_mut() {
+            if let Some(fd) = desc
+                .get_field_by_json_name(k)
+                .or_else(|| desc.get_field_by_name(k))
+            {
+                normalize_v5_json_field(pool, &fd, v);
+            }
+        }
+    }
+}
+
+fn normalize_v5_json_field(pool: &DescriptorPool, fd: &FieldDescriptor, val: &mut JsonValue) {
+    if fd.is_map() {
+        if let Kind::Message(entry_desc) = fd.kind() {
+            if let Some(val_fd) = entry_desc.get_field_by_name("value") {
+                if let Kind::Message(val_desc) = val_fd.kind() {
+                    if let JsonValue::Object(map) = val {
+                        for entry_val in map.values_mut() {
+                            normalize_v5_json_for_descriptor(pool, &val_desc, entry_val);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let Kind::Message(sub_desc) = fd.kind() {
+        if fd.is_list() {
+            if let JsonValue::Array(items) = val {
+                for item in items.iter_mut() {
+                    normalize_v5_json_for_descriptor(pool, &sub_desc, item);
+                }
+            }
+        } else {
+            normalize_v5_json_for_descriptor(pool, &sub_desc, val);
+        }
     }
 }
 
@@ -1509,5 +1604,36 @@ mod tests {
                 br#"{"restricted": true}"#
             )
             .is_ok());
+
+        // 8. Go-compatible plain string IPOrDomain normalization (`common/net/address.go:UnmarshalJSONPB`)
+        let socks_any = reg
+            .load_by_alias(
+                &ctx,
+                "inbound",
+                "socks",
+                br#"{"udpEnabled":true,"address":"127.0.0.1","packetEncoding":"Packet"}"#,
+            )
+            .unwrap();
+        let socks_cfg: v2ray_proto::v2ray::core::proxy::socks::simplified::ServerConfig =
+            unpack_any(&socks_any).unwrap();
+        assert_eq!(
+            socks_cfg.address.unwrap().address,
+            Some(v2ray_proto::v2ray::core::common::net::ip_or_domain::Address::Ip(vec![127, 0, 0, 1]))
+        );
+
+        let vlite_any = reg
+            .load_by_alias(
+                &ctx,
+                "outbound",
+                "vliteu",
+                br#"{"address":"example.com","port":443,"password":"pw"}"#,
+            )
+            .unwrap();
+        let vlite_cfg: v2ray_proto::v2ray::core::proxy::vlite::outbound::UdpProtocolConfig =
+            unpack_any(&vlite_any).unwrap();
+        assert_eq!(
+            vlite_cfg.address.unwrap().address,
+            Some(v2ray_proto::v2ray::core::common::net::ip_or_domain::Address::Domain("example.com".into()))
+        );
     }
 }
