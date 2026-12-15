@@ -94,36 +94,26 @@ jobs:
           path: dist/v2ray-linux-amd64-musl
 
   darwin:
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            asset: v2ray-darwin-arm64
-            run_version: true
-          - target: x86_64-apple-darwin
-            asset: v2ray-darwin-amd64
-            run_version: false
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build ${{ matrix.asset }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build v2ray-darwin-arm64 and v2ray-darwin-amd64
         run: |
-          cargo build --release -p v2ray-cli --bin v2ray --target "${{ matrix.target }}"
+          cargo build --release -p v2ray-cli --bin v2ray --target aarch64-apple-darwin
+          cargo build --release -p v2ray-cli --bin v2ray --target x86_64-apple-darwin
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/v2ray" "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}"
-          file "dist/${{ matrix.asset }}"
-          if [ "${{ matrix.run_version }}" = "true" ]; then
-            "dist/${{ matrix.asset }}" version
-          fi
+          cp target/aarch64-apple-darwin/release/v2ray dist/v2ray-darwin-arm64
+          cp target/x86_64-apple-darwin/release/v2ray dist/v2ray-darwin-amd64
+          chmod +x dist/v2ray-darwin-arm64 dist/v2ray-darwin-amd64
+          file dist/v2ray-darwin-arm64 dist/v2ray-darwin-amd64
+          dist/v2ray-darwin-amd64 version
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: dist-darwin
+          path: dist/v2ray-darwin-*
 
   publish:
     needs: [linux-gnu, linux-musl, darwin]
