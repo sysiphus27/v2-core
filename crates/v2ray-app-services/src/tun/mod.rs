@@ -13,7 +13,7 @@ use smoltcp::{
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
@@ -923,6 +923,7 @@ fn set_fd_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 #[allow(unsafe_code)]
 fn open_linux_tun_fd(if_name: &str) -> io::Result<OwnedFd> {
     use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
     let c_path = CString::new("/dev/net/tun").unwrap();
     // SAFETY: Standard POSIX `open` on static path `/dev/net/tun` with `O_RDWR | O_NONBLOCK | O_CLOEXEC`.
     let raw_fd = unsafe {
@@ -946,7 +947,7 @@ fn open_linux_tun_fd(if_name: &str) -> io::Result<OwnedFd> {
     ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
 
     // Linux `TUNSETIFF` = `_IOW('T', 202, int)` = `0x400454ca`
-    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+    const TUNSETIFF: libc::Ioctl = 0x4004_54ca as libc::Ioctl;
     // SAFETY: Valid `ifreq` struct passed to kernel TUN driver `TUNSETIFF` ioctl on `/dev/net/tun` fd.
     let rc = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF, &ifr) };
     if rc < 0 {

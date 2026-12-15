@@ -1,0 +1,158 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag to build and upload assets for (e.g. v0.0.1)"
+        required: true
+        default: "v0.0.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  linux-gnu:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            asset: v2ray-linux-amd64
+            run_version: true
+          - target: aarch64-unknown-linux-gnu
+            asset: v2ray-linux-arm64
+            run_version: false
+          - target: armv7-unknown-linux-gnueabihf
+            asset: v2ray-linux-armv7
+            run_version: false
+          - target: i686-unknown-linux-gnu
+            asset: v2ray-linux-386
+            run_version: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install zig and cargo-zigbuild
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          echo "/usr/local/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.19.7/cargo-zigbuild-v0.19.7.x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$HOME/.cargo/bin"
+      - name: Build ${{ matrix.asset }} (glibc <= 2.34)
+        run: |
+          cargo zigbuild --release -p v2ray-cli --bin v2ray --target "${{ matrix.target }}.2.34"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/v2ray" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+          if [ "${{ matrix.run_version }}" = "true" ]; then
+            "dist/${{ matrix.asset }}" version
+          fi
+          sh .github/scripts/check-glibc-max.sh "dist/${{ matrix.asset }}" 2.34
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  linux-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build v2ray-linux-amd64-musl
+        run: |
+          cargo build --release -p v2ray-cli --bin v2ray --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/v2ray dist/v2ray-linux-amd64-musl
+          chmod +x dist/v2ray-linux-amd64-musl
+          dist/v2ray-linux-amd64-musl version
+          file dist/v2ray-linux-amd64-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-v2ray-linux-amd64-musl
+          path: dist/v2ray-linux-amd64-musl
+
+  darwin:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            asset: v2ray-darwin-arm64
+            run_version: true
+          - target: x86_64-apple-darwin
+            asset: v2ray-darwin-amd64
+            run_version: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build ${{ matrix.asset }}
+        run: |
+          cargo build --release -p v2ray-cli --bin v2ray --target "${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/v2ray" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+          file "dist/${{ matrix.asset }}"
+          if [ "${{ matrix.run_version }}" = "true" ]; then
+            "dist/${{ matrix.asset }}" version
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: [linux-gnu, linux-musl, darwin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release assets and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          chmod +x v2ray-*
+          sha256sum \
+            v2ray-darwin-amd64 \
+            v2ray-darwin-arm64 \
+            v2ray-linux-386 \
+            v2ray-linux-amd64 \
+            v2ray-linux-amd64-musl \
+            v2ray-linux-arm64 \
+            v2ray-linux-armv7 \
+            > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" v2ray-* SHA256SUMS --clobber
+          else
+            gh release create "$TAG" v2ray-* SHA256SUMS \
+              --title "$TAG" \
+              --generate-notes
+          fi

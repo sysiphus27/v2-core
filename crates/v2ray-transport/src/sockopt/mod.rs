@@ -363,6 +363,9 @@ pub fn apply_inbound_sockopt(
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_udp;
+
     apply_common_linux_options(sock, is_ipv6, cfg, 0)?;
     Ok(())
 }
@@ -619,9 +622,9 @@ pub fn try_recv_udp_with_orig_dst(
         msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast::<libc::c_void>();
         msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iovlen = 1 as _;
         msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = cmsg_buf.0.len();
+        msg.msg_controllen = cmsg_buf.0.len() as _;
 
         let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
         if n < 0 {
