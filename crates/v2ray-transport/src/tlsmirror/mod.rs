@@ -1,24 +1,25 @@
-use crate::{internet, sockopt, tagged, tcp};
+use crate::{internet, sockopt, tagged, tcp, tls};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit as _},
     Aes128Gcm, Aes256Gcm, Nonce,
 };
 use async_trait::async_trait;
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
     XChaCha20,
 };
 use hkdf::Hkdf;
 use prost_types::Any;
-use rand::RngCore;
 use sha2::Sha256;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use v2ray_common::{Address, ConnectionMeta, Destination, SessionContext, V2Error, V2Result};
 use v2ray_core::{
     BoxedTransportListener, BoxedTransportStream, InstanceHandle, OnInboundConnection,
@@ -26,7 +27,7 @@ use v2ray_core::{
 };
 use v2ray_proto::unpack_any;
 use v2ray_proto::v2ray::core::transport::internet::{
-    tlsmirror::server::Config as TlsMirrorConfig, StreamConfig,
+    tls::Config as TlsConfig, tlsmirror::server::Config as TlsMirrorConfig, StreamConfig,
 };
 
 // ============================================================================
@@ -94,6 +95,12 @@ pub fn extract_client_hello_random(fragment: &[u8]) -> V2Result<[u8; 32]> {
     random.copy_from_slice(&fragment[6..38]);
     Ok(random)
 }
+
+/// RFC 8446 Section 4.1.3 SHA-256("HelloRetryRequest") special ServerRandom sentinel.
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
 
 /// Extract 32-byte `ServerRandom` and negotiated `cipher_suite` (`u16` BE) from a TLS `ServerHello` fragment.
 pub fn extract_server_hello_random_and_suite(fragment: &[u8]) -> V2Result<([u8; 32], u16)> {
@@ -425,59 +432,8 @@ impl TlsMirrorDirectionCrypto {
 }
 
 // ============================================================================
-// 4. Synthetic Carrier Handshake Builders + `TlsMirrorEngine`
+// 4. Real Pure-Rust Carrier TLS Handshake & Mirror Relay (`TlsMirrorEngine`)
 // ============================================================================
-
-fn build_synthetic_client_hello(client_random: &[u8; 32]) -> CarrierTlsRecord {
-    // Minimal valid TLS 1.2/1.3 ClientHello carrying `client_random` + cipher suite `0x1301`
-    let mut hs_body = Vec::with_capacity(44);
-    hs_body.extend_from_slice(&TLS_LEGACY_VERSION_12.to_be_bytes());
-    hs_body.extend_from_slice(client_random);
-    hs_body.push(0); // session_id_len = 0
-    hs_body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites_len = 2
-    hs_body.extend_from_slice(&0x1301u16.to_be_bytes()); // TLS_AES_128_GCM_SHA256
-    hs_body.push(1); // compression_methods_len = 1
-    hs_body.push(0); // null compression
-    hs_body.extend_from_slice(&0u16.to_be_bytes()); // extensions_len = 0
-
-    let len24 = hs_body.len() as u32;
-    let mut fragment = Vec::with_capacity(4 + hs_body.len());
-    fragment.push(0x01); // ClientHello
-    fragment.push(((len24 >> 16) & 0xff) as u8);
-    fragment.push(((len24 >> 8) & 0xff) as u8);
-    fragment.push((len24 & 0xff) as u8);
-    fragment.extend_from_slice(&hs_body);
-
-    CarrierTlsRecord {
-        record_type: TLS_CONTENT_HANDSHAKE,
-        legacy_version: 0x0301,
-        fragment,
-    }
-}
-
-fn build_synthetic_server_hello(server_random: &[u8; 32], suite: u16) -> CarrierTlsRecord {
-    let mut hs_body = Vec::with_capacity(40);
-    hs_body.extend_from_slice(&TLS_LEGACY_VERSION_12.to_be_bytes());
-    hs_body.extend_from_slice(server_random);
-    hs_body.push(0); // session_id_len = 0
-    hs_body.extend_from_slice(&suite.to_be_bytes());
-    hs_body.push(0); // compression_method = 0
-    hs_body.extend_from_slice(&0u16.to_be_bytes()); // extensions_len = 0
-
-    let len24 = hs_body.len() as u32;
-    let mut fragment = Vec::with_capacity(4 + hs_body.len());
-    fragment.push(0x02); // ServerHello
-    fragment.push(((len24 >> 16) & 0xff) as u8);
-    fragment.push(((len24 >> 8) & 0xff) as u8);
-    fragment.push((len24 & 0xff) as u8);
-    fragment.extend_from_slice(&hs_body);
-
-    CarrierTlsRecord {
-        record_type: TLS_CONTENT_HANDSHAKE,
-        legacy_version: TLS_LEGACY_VERSION_12,
-        fragment,
-    }
-}
 
 fn parse_primary_key(cfg: &TlsMirrorConfig) -> V2Result<[u8; 32]> {
     <[u8; 32]>::try_from(cfg.primary_key.as_slice()).map_err(|_| {
@@ -488,12 +444,57 @@ fn parse_primary_key(cfg: &TlsMirrorConfig) -> V2Result<[u8; 32]> {
     })
 }
 
+fn build_carrier_tls_client_config(cfg: &TlsMirrorConfig) -> V2Result<Arc<rustls::ClientConfig>> {
+    if let Some(tg) = &cfg.embedded_traffic_generator {
+        if let Some(sec_any) = &tg.security_settings {
+            if let Ok(tls_cfg) = unpack_any::<TlsConfig>(sec_any) {
+                return Ok(Arc::new(tls::build_rustls_client_config(
+                    &tls_cfg,
+                    Some(tls::pure_rust_crypto_provider()),
+                )?));
+            }
+        }
+    }
+    let tls_cfg = TlsConfig {
+        allow_insecure: true,
+        disable_system_root: true,
+        next_protocol: vec!["http/1.1".into()],
+        ..Default::default()
+    };
+    Ok(Arc::new(tls::build_rustls_client_config(
+        &tls_cfg,
+        Some(tls::pure_rust_crypto_provider()),
+    )?))
+}
+
+fn standalone_carrier_tls_server_config() -> V2Result<Arc<rustls::ServerConfig>> {
+    static SRV_CFG: OnceLock<Arc<rustls::ServerConfig>> = OnceLock::new();
+    if let Some(existing) = SRV_CFG.get() {
+        return Ok(Arc::clone(existing));
+    }
+    let tls_cfg = TlsConfig {
+        next_protocol: vec!["http/1.1".into()],
+        ..Default::default()
+    };
+    let built = Arc::new(tls::build_rustls_server_config(
+        &tls_cfg,
+        Some("tlsmirror.internal.v2fly.org"),
+    )?);
+    Ok(Arc::clone(SRV_CFG.get_or_init(|| built)))
+}
+
 /// Async stream adapter encoding/decoding covert V2Ray bytes over TLSMirror `0x17` records.
 struct TlsMirrorChannelStream {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     rx: mpsc::Receiver<Vec<u8>>,
     rx_buf: BytesMut,
     eof: bool,
+}
+
+impl Drop for TlsMirrorChannelStream {
+    fn drop(&mut self) {
+        self.tx = None;
+    }
 }
 
 impl AsyncRead for TlsMirrorChannelStream {
@@ -538,9 +539,15 @@ impl AsyncWrite for TlsMirrorChannelStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let Some(tx) = &self.tx else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLSMirror channel shut down",
+            )));
+        };
         let chunk = buf[..buf.len().min(8192)].to_vec();
         let n = chunk.len();
-        match self.tx.try_send(chunk) {
+        match tx.try_send(chunk) {
             Ok(()) => Poll::Ready(Ok(n)),
             Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -561,69 +568,501 @@ impl AsyncWrite for TlsMirrorChannelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.tx = None;
         Poll::Ready(Ok(()))
     }
 }
 
-fn spawn_direct_tlsmirror_stream(
-    raw_conn: BoxedTransportStream,
-    mut tx_crypto: TlsMirrorDirectionCrypto,
-    mut rx_crypto: TlsMirrorDirectionCrypto,
-    padding_enabled: bool,
-) -> BoxedTransportStream {
-    let (mut rhalf, mut whalf) = tokio::io::split(raw_conn);
-    let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
-    let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(128);
+/// Negotiated carrier TLS handshake parameters captured concurrently from genuine C2S `ClientHello`
+/// and non-HRR S2C `ServerHello` records (matching Go `mirrorbase/conn.go` concurrent workers).
+#[derive(Debug, Clone, Copy)]
+struct CapturedHandshake {
+    client_random: [u8; 32],
+    server_random: [u8; 32],
+    cipher_suite: u16,
+    legacy_version: u16,
+}
 
-    // Outbound covert record writer
+/// Shared lock-free-friendly handshake collector bridging concurrent C2S and S2C workers so
+/// multi-record handshakes and TLS 1.3 `HelloRetryRequest` roundtrips flow without deadlock!
+struct HandshakeCollector {
+    state: parking_lot::Mutex<(Option<[u8; 32]>, Option<([u8; 32], u16, u16)>)>,
+    tx: tokio::sync::watch::Sender<Option<CapturedHandshake>>,
+}
+
+impl HandshakeCollector {
+    fn new() -> (Arc<Self>, tokio::sync::watch::Receiver<Option<CapturedHandshake>>) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (
+            Arc::new(Self {
+                state: parking_lot::Mutex::new((None, None)),
+                tx,
+            }),
+            rx,
+        )
+    }
+
+    fn record_client_random(&self, cr: [u8; 32]) {
+        let mut g = self.state.lock();
+        g.0 = Some(cr);
+        if let (Some(client_random), Some((server_random, cipher_suite, legacy_version))) = *g {
+            let _ = self.tx.send(Some(CapturedHandshake {
+                client_random,
+                server_random,
+                cipher_suite,
+                legacy_version,
+            }));
+        }
+    }
+
+    fn record_server_hello(&self, sr: [u8; 32], cipher_suite: u16, legacy_version: u16) {
+        if sr == HELLO_RETRY_REQUEST_RANDOM {
+            return;
+        }
+        let mut g = self.state.lock();
+        g.1 = Some((sr, cipher_suite, legacy_version));
+        if let (Some(client_random), Some((server_random, suite, ver))) = *g {
+            let _ = self.tx.send(Some(CapturedHandshake {
+                client_random,
+                server_random,
+                cipher_suite: suite,
+                legacy_version: ver,
+            }));
+        }
+    }
+}
+
+/// Spawn a dedicated cancel-safe TLS record reader feeding complete `CarrierTlsRecord`s into a
+/// bounded `mpsc::Receiver` (so `tokio::select!` in mux loops NEVER drops a partial `read_exact`!).
+fn spawn_carrier_record_reader<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+) -> mpsc::Receiver<CarrierTlsRecord> {
+    let (tx, rx) = mpsc::channel::<CarrierTlsRecord>(64);
     tokio::spawn(async move {
-        while let Some(plain) = app_tx_rx.recv().await {
-            let payload = if padding_enabled {
-                pack_padded(&plain, 0)
-            } else {
-                plain
-            };
-            let Ok(rec) = tx_crypto.seal_covert_record(&payload, TLS_LEGACY_VERSION_12) else {
-                break;
-            };
-            let mut wire = BytesMut::with_capacity(5 + rec.fragment.len());
-            wire.put_u8(rec.record_type);
-            wire.put_u16(rec.legacy_version);
-            wire.put_u16(rec.fragment.len() as u16);
-            wire.extend_from_slice(&rec.fragment);
-            if whalf.write_all(&wire).await.is_err() {
+        while let Ok(Some(rec)) = CarrierTlsRecord::read_from(&mut reader).await {
+            if tx.send(rec).await.is_err() {
                 break;
             }
         }
-        let _ = whalf.shutdown().await;
+    });
+    rx
+}
+
+/// Drive the client-side TLSMirror relay between an embedded real `tokio-rustls` carrier TLS client
+/// and the remote TLSMirror server (`remote_conn`). Runs concurrent C2S and S2C record workers
+/// (supporting TLS 1.3 `HelloRetryRequest` and TLS 1.2), waits for the real carrier TLS handshake
+/// to complete, and keeps the covert `:c2s`/`:s2c` tunnel alive even if the carrier closes early!
+async fn run_real_carrier_client_handshake(
+    remote_conn: BoxedTransportStream,
+    mut meta: ConnectionMeta,
+    cfg: &TlsMirrorConfig,
+    server_name_fallback: Option<&str>,
+) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
+    let primary_key = parse_primary_key(cfg)?;
+    let padding_enabled = cfg
+        .transport_layer_padding
+        .as_ref()
+        .is_some_and(|p| p.enabled);
+    let watermark_enabled = cfg.sequence_watermarking_enabled;
+    let explicit_suites = cfg.explicit_nonce_ciphersuites.clone();
+    let client_tls_cfg = build_carrier_tls_client_config(cfg)?;
+    let sni_str = server_name_fallback
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if !cfg.forward_address.is_empty() {
+                Some(cfg.forward_address.as_str())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("localhost")
+        .to_owned();
+    let server_name = tls::make_server_name(Some(&sni_str))?;
+
+    let (carrier_tls_io, mirror_local_io) = tokio::io::duplex(65536);
+    let (hs_done_tx, hs_done_rx) = oneshot::channel::<V2Result<Option<String>>>();
+
+    // Drive REAL pure-Rust carrier TLS client handshake via `tokio-rustls` + `pure_rust_crypto_provider()`!
+    let connector = TlsConnector::from(client_tls_cfg);
+    tokio::spawn(async move {
+        match connector.connect(server_name, carrier_tls_io).await {
+            Ok(mut tls_stream) => {
+                let alpn = tls_stream
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(ToOwned::to_owned);
+                let _ = hs_done_tx.send(Ok(alpn));
+                // Drain any genuine carrier HTTPS response records cleanly without blocking mirror;
+                // early carrier EOF simply ends this background task while covert tunnel stays alive!
+                let mut sink = [0u8; 4096];
+                while let Ok(n) = tls_stream.read(&mut sink).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = hs_done_tx.send(Err(V2Error::crypto(format!(
+                    "TLSMirror carrier TLS client handshake failed: {e}"
+                ))));
+            }
+        }
     });
 
-    // Inbound covert record trial-decrypting reader
+    let (local_read, mut local_write) = tokio::io::split(mirror_local_io);
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote_conn);
+    let (hs_collector, mut hs_rx_c2s) = HandshakeCollector::new();
+    let mut hs_rx_s2c = hs_rx_c2s.clone();
+
+    let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(128);
+    let mut local_carrier_rx = spawn_carrier_record_reader(local_read);
+
+    // Concurrent C2S mux: observes ClientHello (including HRR retries), forwards genuine carrier
+    // records, and once handshake keys are derived injects covert `:c2s` records!
+    let c2s_collector = Arc::clone(&hs_collector);
+    let c2s_explicit_suites = explicit_suites.clone();
     tokio::spawn(async move {
-        while let Ok(Some(mut rec)) = CarrierTlsRecord::read_from(&mut rhalf).await {
-            if let Some(decrypted) = rx_crypto.process_inbound_record(&mut rec) {
-                let data = if padding_enabled {
-                    let Some(unpacked) = unpack_padded(&decrypted) else {
-                        continue;
+        let mut c2s_tx_crypto: Option<(TlsMirrorDirectionCrypto, u16)> = None;
+        let mut carrier_eof = false;
+        loop {
+            if c2s_tx_crypto.is_none() {
+                if let Some(hs) = *hs_rx_c2s.borrow_and_update() {
+                    let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &c2s_explicit_suites);
+                    c2s_tx_crypto = Some((
+                        TlsMirrorDirectionCrypto::derive(
+                            &primary_key,
+                            &hs.client_random,
+                            &hs.server_random,
+                            ":c2s",
+                            watermark_enabled,
+                            exp,
+                        ),
+                        hs.legacy_version,
+                    ));
+                }
+            }
+            let crypto_ready = c2s_tx_crypto.is_some();
+
+            tokio::select! {
+                biased;
+                _ = hs_rx_c2s.changed(), if !crypto_ready => {}
+                carrier_res = local_carrier_rx.recv(), if !carrier_eof => {
+                    match carrier_res {
+                        Some(mut rec) => {
+                            if rec.record_type == TLS_CONTENT_HANDSHAKE {
+                                if let Ok(cr) = extract_client_hello_random(&rec.fragment) {
+                                    c2s_collector.record_client_random(cr);
+                                }
+                            }
+                            if let Some((ref mut crypto, _)) = c2s_tx_crypto {
+                                crypto.transform_outbound_carrier_record(&mut rec);
+                            }
+                            if remote_write.write_all(&rec.encode()).await.is_err() {
+                                break;
+                            }
+                            let _ = remote_write.flush().await;
+                        }
+                        None => {
+                            // Carrier TLS client closed/EOF — keep covert tunnel alive!
+                            carrier_eof = true;
+                        }
+                    }
+                }
+                maybe_covert = app_tx_rx.recv(), if crypto_ready => {
+                    let Some(plain) = maybe_covert else { break; };
+                    let (ref mut crypto, legacy_ver) = c2s_tx_crypto.as_mut().unwrap();
+                    let payload = if padding_enabled {
+                        pack_padded(&plain, 0)
+                    } else {
+                        plain
                     };
-                    unpacked.to_vec()
-                } else {
-                    decrypted
-                };
-                if !data.is_empty() && app_rx_tx.send(data).await.is_err() {
-                    break;
+                    let Ok(rec) = crypto.seal_covert_record(&payload, *legacy_ver) else {
+                        break;
+                    };
+                    if remote_write.write_all(&rec.encode()).await.is_err() {
+                        break;
+                    }
+                    let _ = remote_write.flush().await;
                 }
             }
         }
+        let _ = remote_write.shutdown().await;
     });
 
-    Box::new(TlsMirrorChannelStream {
-        tx: app_tx,
-        rx: app_rx,
-        rx_buf: BytesMut::new(),
-        eof: false,
-    })
+    // Concurrent S2C demux: observes real ServerHello (ignoring HelloRetryRequest), trial-decrypts
+    // covert `:s2c` records into V2Ray, and forwards genuine carrier records to carrier TLS client!
+    let s2c_collector = hs_collector;
+    tokio::spawn(async move {
+        let mut s2c_rx_crypto: Option<TlsMirrorDirectionCrypto> = None;
+        let mut local_write_closed = false;
+        while let Ok(Some(mut rec)) = CarrierTlsRecord::read_from(&mut remote_read).await {
+            if rec.record_type == TLS_CONTENT_HANDSHAKE {
+                if let Ok((sr, suite)) = extract_server_hello_random_and_suite(&rec.fragment) {
+                    s2c_collector.record_server_hello(sr, suite, rec.legacy_version);
+                }
+            }
+            if s2c_rx_crypto.is_none() {
+                if let Some(hs) = *hs_rx_s2c.borrow_and_update() {
+                    let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &explicit_suites);
+                    s2c_rx_crypto = Some(TlsMirrorDirectionCrypto::derive(
+                        &primary_key,
+                        &hs.client_random,
+                        &hs.server_random,
+                        ":s2c",
+                        watermark_enabled,
+                        exp,
+                    ));
+                }
+            }
+
+            if let Some(ref mut crypto) = s2c_rx_crypto {
+                if let Some(decrypted) = crypto.process_inbound_record(&mut rec) {
+                    let data = if padding_enabled {
+                        let Some(unpacked) = unpack_padded(&decrypted) else {
+                            continue;
+                        };
+                        unpacked.to_vec()
+                    } else {
+                        decrypted
+                    };
+                    if !data.is_empty() && app_rx_tx.send(data).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if !local_write_closed
+                && (local_write.write_all(&rec.encode()).await.is_err()
+                    || local_write.flush().await.is_err())
+            {
+                local_write_closed = true;
+            }
+        }
+        let _ = local_write.shutdown().await;
+    });
+
+    // Wait for the REAL pure-Rust carrier TLS handshake to complete before exposing the covert stream!
+    let negotiated_alpn = hs_done_rx
+        .await
+        .map_err(|_| V2Error::crypto("TLSMirror carrier TLS client task terminated"))??;
+    meta.sni = Some(Arc::from(sni_str));
+    if let Some(alpn) = negotiated_alpn {
+        meta.negotiated_alpn = Some(Arc::from(alpn));
+    }
+
+    Ok((
+        Box::new(TlsMirrorChannelStream {
+            tx: Some(app_tx),
+            rx: app_rx,
+            rx_buf: BytesMut::new(),
+            eof: false,
+        }),
+        meta,
+    ))
+}
+
+/// Drive the standalone server-side TLSMirror relay backed by a real in-process `tokio-rustls`
+/// carrier TLS server (`SecurityEngine::wrap_server` / direct listener without `forward_address`).
+async fn run_real_carrier_standalone_server_handshake(
+    client_conn: BoxedTransportStream,
+    mut meta: ConnectionMeta,
+    cfg: &TlsMirrorConfig,
+) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
+    let primary_key = parse_primary_key(cfg)?;
+    let padding_enabled = cfg
+        .transport_layer_padding
+        .as_ref()
+        .is_some_and(|p| p.enabled);
+    let watermark_enabled = cfg.sequence_watermarking_enabled;
+    let explicit_suites = cfg.explicit_nonce_ciphersuites.clone();
+    let srv_tls_cfg = standalone_carrier_tls_server_config()?;
+
+    let (carrier_srv_io, mirror_srv_io) = tokio::io::duplex(65536);
+    let (hs_done_tx, hs_done_rx) =
+        oneshot::channel::<V2Result<(Option<String>, Option<String>)>>();
+
+    let acceptor = TlsAcceptor::from(srv_tls_cfg);
+    tokio::spawn(async move {
+        match acceptor.accept(carrier_srv_io).await {
+            Ok(mut tls_stream) => {
+                let (_, srv_conn) = tls_stream.get_ref();
+                let sni = srv_conn.server_name().map(ToOwned::to_owned);
+                let alpn = srv_conn
+                    .alpn_protocol()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(ToOwned::to_owned);
+                let _ = hs_done_tx.send(Ok((sni, alpn)));
+                // Drain any genuine carrier data cleanly without disturbing the covert tunnel
+                let mut sink = [0u8; 4096];
+                while let Ok(n) = tls_stream.read(&mut sink).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = hs_done_tx.send(Err(V2Error::crypto(format!(
+                    "TLSMirror carrier TLS server handshake failed: {e}"
+                ))));
+            }
+        }
+    });
+
+    let (mut c_read, mut c_write) = tokio::io::split(client_conn);
+    let (o_read, mut o_write) = tokio::io::split(mirror_srv_io);
+    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::new();
+    let mut hs_rx_c2s = hs_rx_s2c.clone();
+
+    let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(128);
+    let mut origin_carrier_rx = spawn_carrier_record_reader(o_read);
+
+    // Concurrent S2C mux: observes real ServerHello, forwards genuine origin records, and injects
+    // covert `:s2c` records — surviving carrier origin early EOF!
+    let s2c_collector = Arc::clone(&hs_collector);
+    let s2c_explicit_suites = explicit_suites.clone();
+    tokio::spawn(async move {
+        let mut s2c_tx_crypto: Option<(TlsMirrorDirectionCrypto, u16)> = None;
+        let mut origin_eof = false;
+        loop {
+            if s2c_tx_crypto.is_none() {
+                if let Some(hs) = *hs_rx_s2c.borrow_and_update() {
+                    let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &s2c_explicit_suites);
+                    s2c_tx_crypto = Some((
+                        TlsMirrorDirectionCrypto::derive(
+                            &primary_key,
+                            &hs.client_random,
+                            &hs.server_random,
+                            ":s2c",
+                            watermark_enabled,
+                            exp,
+                        ),
+                        hs.legacy_version,
+                    ));
+                }
+            }
+            let crypto_ready = s2c_tx_crypto.is_some();
+
+            tokio::select! {
+                biased;
+                _ = hs_rx_s2c.changed(), if !crypto_ready => {}
+                orig_res = origin_carrier_rx.recv(), if !origin_eof => {
+                    match orig_res {
+                        Some(mut rec) => {
+                            if rec.record_type == TLS_CONTENT_HANDSHAKE {
+                                if let Ok((sr, suite)) = extract_server_hello_random_and_suite(&rec.fragment) {
+                                    s2c_collector.record_server_hello(sr, suite, rec.legacy_version);
+                                }
+                            }
+                            if let Some((ref mut crypto, _)) = s2c_tx_crypto {
+                                crypto.transform_outbound_carrier_record(&mut rec);
+                            }
+                            if c_write.write_all(&rec.encode()).await.is_err() {
+                                break;
+                            }
+                            let _ = c_write.flush().await;
+                        }
+                        None => {
+                            origin_eof = true;
+                        }
+                    }
+                }
+                maybe_covert = app_tx_rx.recv(), if crypto_ready => {
+                    let Some(plain) = maybe_covert else { break; };
+                    let (ref mut crypto, legacy_ver) = s2c_tx_crypto.as_mut().unwrap();
+                    let payload = if padding_enabled {
+                        pack_padded(&plain, 0)
+                    } else {
+                        plain
+                    };
+                    let Ok(rec) = crypto.seal_covert_record(&payload, *legacy_ver) else {
+                        break;
+                    };
+                    if c_write.write_all(&rec.encode()).await.is_err() {
+                        break;
+                    }
+                    let _ = c_write.flush().await;
+                }
+            }
+        }
+        let _ = c_write.shutdown().await;
+    });
+
+    // Concurrent C2S demux: observes ClientHello, trial-decrypts `:c2s` covert records, and
+    // forwards genuine carrier records to the carrier TLS server (surviving carrier close!).
+    let c2s_collector = hs_collector;
+    tokio::spawn(async move {
+        let mut c2s_rx_crypto: Option<TlsMirrorDirectionCrypto> = None;
+        let mut origin_write_closed = false;
+        while let Ok(Some(mut rec)) = CarrierTlsRecord::read_from(&mut c_read).await {
+            if rec.record_type == TLS_CONTENT_HANDSHAKE {
+                if let Ok(cr) = extract_client_hello_random(&rec.fragment) {
+                    c2s_collector.record_client_random(cr);
+                }
+            }
+            if c2s_rx_crypto.is_none() {
+                if let Some(hs) = *hs_rx_c2s.borrow_and_update() {
+                    let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &explicit_suites);
+                    c2s_rx_crypto = Some(TlsMirrorDirectionCrypto::derive(
+                        &primary_key,
+                        &hs.client_random,
+                        &hs.server_random,
+                        ":c2s",
+                        watermark_enabled,
+                        exp,
+                    ));
+                }
+            }
+
+            if let Some(ref mut crypto) = c2s_rx_crypto {
+                if let Some(decrypted) = crypto.process_inbound_record(&mut rec) {
+                    let data = if padding_enabled {
+                        let Some(u) = unpack_padded(&decrypted) else {
+                            continue;
+                        };
+                        u.to_vec()
+                    } else {
+                        decrypted
+                    };
+                    if !data.is_empty() && app_rx_tx.send(data).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if !origin_write_closed
+                && (o_write.write_all(&rec.encode()).await.is_err()
+                    || o_write.flush().await.is_err())
+            {
+                origin_write_closed = true;
+            }
+        }
+        let _ = o_write.shutdown().await;
+    });
+
+    let (sni, alpn) = hs_done_rx
+        .await
+        .map_err(|_| V2Error::crypto("TLSMirror carrier TLS server task terminated"))??;
+    if let Some(s) = sni {
+        meta.sni = Some(Arc::from(s));
+    }
+    if let Some(a) = alpn {
+        meta.negotiated_alpn = Some(Arc::from(a));
+    }
+
+    Ok((
+        Box::new(TlsMirrorChannelStream {
+            tx: Some(app_tx),
+            rx: app_rx,
+            rx_buf: BytesMut::new(),
+            eof: false,
+        }),
+        meta,
+    ))
 }
 
 pub struct TlsMirrorEngine;
@@ -636,107 +1075,27 @@ impl SecurityEngine for TlsMirrorEngine {
 
     async fn wrap_client(
         &self,
-        mut conn: BoxedTransportStream,
+        conn: BoxedTransportStream,
         meta: ConnectionMeta,
         security_settings: &Any,
-        _server_name_fallback: Option<&str>,
+        server_name_fallback: Option<&str>,
         _env: &TransportEnv,
         _instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let cfg = unpack_any::<TlsMirrorConfig>(security_settings)?;
-        let primary_key = parse_primary_key(&cfg)?;
-        let padding_enabled = cfg
-            .transport_layer_padding
-            .as_ref()
-            .is_some_and(|p| p.enabled);
-
-        let mut client_random = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut client_random);
-        let ch = build_synthetic_client_hello(&client_random);
-        conn.write_all(&ch.encode()).await?;
-        conn.flush().await?;
-
-        let sh_rec = CarrierTlsRecord::read_from(&mut conn)
-            .await?
-            .ok_or_else(|| V2Error::protocol("EOF waiting for TLSMirror ServerHello"))?;
-        let (server_random, suite) = extract_server_hello_random_and_suite(&sh_rec.fragment)?;
-        let explicit_nonce =
-            is_tls12_explicit_nonce_suite(suite, &cfg.explicit_nonce_ciphersuites);
-
-        let tx_crypto = TlsMirrorDirectionCrypto::derive(
-            &primary_key,
-            &client_random,
-            &server_random,
-            ":c2s",
-            cfg.sequence_watermarking_enabled,
-            explicit_nonce,
-        );
-        let rx_crypto = TlsMirrorDirectionCrypto::derive(
-            &primary_key,
-            &client_random,
-            &server_random,
-            ":s2c",
-            cfg.sequence_watermarking_enabled,
-            explicit_nonce,
-        );
-
-        Ok((
-            spawn_direct_tlsmirror_stream(conn, tx_crypto, rx_crypto, padding_enabled),
-            meta,
-        ))
+        run_real_carrier_client_handshake(conn, meta, &cfg, server_name_fallback).await
     }
 
     async fn wrap_server(
         &self,
-        mut conn: BoxedTransportStream,
+        conn: BoxedTransportStream,
         meta: ConnectionMeta,
         security_settings: &Any,
         _env: &TransportEnv,
         _instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let cfg = unpack_any::<TlsMirrorConfig>(security_settings)?;
-        let primary_key = parse_primary_key(&cfg)?;
-        let padding_enabled = cfg
-            .transport_layer_padding
-            .as_ref()
-            .is_some_and(|p| p.enabled);
-
-        let ch_rec = CarrierTlsRecord::read_from(&mut conn)
-            .await?
-            .ok_or_else(|| V2Error::protocol("EOF waiting for TLSMirror ClientHello"))?;
-        let client_random = extract_client_hello_random(&ch_rec.fragment)?;
-
-        let mut server_random = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut server_random);
-        let suite = 0x1301u16;
-        let sh = build_synthetic_server_hello(&server_random, suite);
-        conn.write_all(&sh.encode()).await?;
-        conn.flush().await?;
-
-        let explicit_nonce =
-            is_tls12_explicit_nonce_suite(suite, &cfg.explicit_nonce_ciphersuites);
-
-        let rx_crypto = TlsMirrorDirectionCrypto::derive(
-            &primary_key,
-            &client_random,
-            &server_random,
-            ":c2s",
-            cfg.sequence_watermarking_enabled,
-            explicit_nonce,
-        );
-        let tx_crypto = TlsMirrorDirectionCrypto::derive(
-            &primary_key,
-            &client_random,
-            &server_random,
-            ":s2c",
-            cfg.sequence_watermarking_enabled,
-            explicit_nonce,
-        );
-
-        Ok((
-            spawn_direct_tlsmirror_stream(conn, tx_crypto, rx_crypto, padding_enabled),
-            meta,
-        ))
+        run_real_carrier_standalone_server_handshake(conn, meta, &cfg).await
     }
 }
 
@@ -757,9 +1116,10 @@ fn extract_tlsmirror_config(stream_config: Option<&StreamConfig>) -> V2Result<Tl
 }
 
 /// Transparent carrier MITM server handler (`tlsmirror/server/conn.go` + `mirrorbase/conn.go`):
-/// Passively forwards real TLS handshake & carrier `application_data` between `client_conn` and
-/// `origin_conn`, extracts `ClientRandom` + `ServerRandom`, swallows covert `:c2s` records into V2Ray,
-/// and injects covert `:s2c` records back to the client!
+/// Passively forwards real TLS handshake (including TLS 1.3 `HelloRetryRequest`) & carrier
+/// `application_data` between `client_conn` and `origin_conn`, extracts `ClientRandom` + `ServerRandom`,
+/// swallows covert `:c2s` records into V2Ray, and injects covert `:s2c` records back to the client —
+/// keeping the covert tunnel alive even if the carrier origin sends EOF early!
 async fn run_carrier_mitm_server_session(
     client_conn: BoxedTransportStream,
     origin_conn: BoxedTransportStream,
@@ -772,75 +1132,99 @@ async fn run_carrier_mitm_server_session(
         .transport_layer_padding
         .as_ref()
         .is_some_and(|p| p.enabled);
+    let watermark_enabled = cfg.sequence_watermarking_enabled;
+    let explicit_suites = cfg.explicit_nonce_ciphersuites.clone();
 
     let (mut c_read, mut c_write) = tokio::io::split(client_conn);
-    let (mut o_read, mut o_write) = tokio::io::split(origin_conn);
-
-    // 1. Read & forward ClientHello -> extract 32B ClientRandom
-    let ch_rec = CarrierTlsRecord::read_from(&mut c_read)
-        .await?
-        .ok_or_else(|| V2Error::protocol("EOF before carrier ClientHello"))?;
-    let client_random = extract_client_hello_random(&ch_rec.fragment)?;
-    o_write.write_all(&ch_rec.encode()).await?;
-    o_write.flush().await?;
-
-    // 2. Read & forward ServerHello -> extract 32B ServerRandom & negotiated CipherSuite
-    let sh_rec = CarrierTlsRecord::read_from(&mut o_read)
-        .await?
-        .ok_or_else(|| V2Error::protocol("EOF before carrier ServerHello"))?;
-    let (server_random, suite) = extract_server_hello_random_and_suite(&sh_rec.fragment)?;
-    let explicit_nonce = is_tls12_explicit_nonce_suite(suite, &cfg.explicit_nonce_ciphersuites);
-    let legacy_ver = sh_rec.legacy_version;
-    c_write.write_all(&sh_rec.encode()).await?;
-    c_write.flush().await?;
-
-    let mut c2s_rx_crypto = TlsMirrorDirectionCrypto::derive(
-        &primary_key,
-        &client_random,
-        &server_random,
-        ":c2s",
-        cfg.sequence_watermarking_enabled,
-        explicit_nonce,
-    );
-    let mut s2c_tx_crypto = TlsMirrorDirectionCrypto::derive(
-        &primary_key,
-        &client_random,
-        &server_random,
-        ":s2c",
-        cfg.sequence_watermarking_enabled,
-        explicit_nonce,
-    );
+    let (o_read, mut o_write) = tokio::io::split(origin_conn);
+    let (hs_collector, mut hs_rx_s2c) = HandshakeCollector::new();
+    let mut hs_rx_c2s = hs_rx_s2c.clone();
 
     let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(128);
     let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(128);
+    let activated_flag = Arc::new(AtomicBool::new(false));
+    let activated_s2c = Arc::clone(&activated_flag);
 
-    // S2C mux task: forwards real origin records AND injects covert `:s2c` records!
+    let mut origin_carrier_rx = spawn_carrier_record_reader(o_read);
+
+    // Concurrent S2C mux task: observes real ServerHello, forwards real origin records, AND injects
+    // covert `:s2c` records — surviving carrier origin early EOF cleanly!
+    let s2c_collector = Arc::clone(&hs_collector);
+    let s2c_explicit_suites = explicit_suites.clone();
     tokio::spawn(async move {
+        let mut s2c_tx_crypto: Option<(TlsMirrorDirectionCrypto, u16)> = None;
+        let mut origin_eof = false;
+        let mut covert_closed = false;
         loop {
-            tokio::select! {
-                maybe_covert = app_tx_rx.recv() => {
-                    let Some(plain) = maybe_covert else { break; };
-                    let payload = if padding_enabled {
-                        pack_padded(&plain, 0)
-                    } else {
-                        plain
-                    };
-                    let Ok(rec) = s2c_tx_crypto.seal_covert_record(&payload, legacy_ver) else {
-                        break;
-                    };
-                    if c_write.write_all(&rec.encode()).await.is_err() {
-                        break;
-                    }
+            if origin_eof && covert_closed {
+                break;
+            }
+            if s2c_tx_crypto.is_none() {
+                if let Some(hs) = *hs_rx_s2c.borrow_and_update() {
+                    let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &s2c_explicit_suites);
+                    s2c_tx_crypto = Some((
+                        TlsMirrorDirectionCrypto::derive(
+                            &primary_key,
+                            &hs.client_random,
+                            &hs.server_random,
+                            ":s2c",
+                            watermark_enabled,
+                            exp,
+                        ),
+                        hs.legacy_version,
+                    ));
                 }
-                orig_res = CarrierTlsRecord::read_from(&mut o_read) => {
+            }
+            let crypto_ready = s2c_tx_crypto.is_some();
+
+            tokio::select! {
+                biased;
+                _ = hs_rx_s2c.changed(), if !crypto_ready => {}
+                orig_res = origin_carrier_rx.recv(), if !origin_eof => {
                     match orig_res {
-                        Ok(Some(mut rec)) => {
-                            s2c_tx_crypto.transform_outbound_carrier_record(&mut rec);
+                        Some(mut rec) => {
+                            if rec.record_type == TLS_CONTENT_HANDSHAKE {
+                                if let Ok((sr, suite)) = extract_server_hello_random_and_suite(&rec.fragment) {
+                                    s2c_collector.record_server_hello(sr, suite, rec.legacy_version);
+                                }
+                            }
+                            if let Some((ref mut crypto, _)) = s2c_tx_crypto {
+                                crypto.transform_outbound_carrier_record(&mut rec);
+                            }
                             if c_write.write_all(&rec.encode()).await.is_err() {
                                 break;
                             }
+                            let _ = c_write.flush().await;
                         }
-                        _ => break,
+                        None => {
+                            // Origin sent EOF early; keep covert tunnel alive!
+                            origin_eof = true;
+                        }
+                    }
+                }
+                maybe_covert = app_tx_rx.recv(), if !covert_closed && crypto_ready => {
+                    match maybe_covert {
+                        Some(plain) => {
+                            let (ref mut crypto, legacy_ver) = s2c_tx_crypto.as_mut().unwrap();
+                            let payload = if padding_enabled {
+                                pack_padded(&plain, 0)
+                            } else {
+                                plain
+                            };
+                            let Ok(rec) = crypto.seal_covert_record(&payload, *legacy_ver) else {
+                                break;
+                            };
+                            if c_write.write_all(&rec.encode()).await.is_err() {
+                                break;
+                            }
+                            let _ = c_write.flush().await;
+                        }
+                        None => {
+                            covert_closed = true;
+                            if origin_eof || activated_s2c.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -848,37 +1232,65 @@ async fn run_carrier_mitm_server_session(
         let _ = c_write.shutdown().await;
     });
 
-    // C2S demux task: trial-decrypts `:c2s` records; swallows covert records into V2Ray (activating
-    // `on_conn` on the first authentic covert frame!) and forwards genuine carrier records to `o_write`!
-    let mut activated = false;
+    // Concurrent C2S demux task: observes ClientHello, trial-decrypts `:c2s` records into V2Ray
+    // (activating `on_conn` on the first authentic covert frame!), and forwards genuine carrier
+    // records to `o_write` while surviving origin early close!
+    let mut c2s_rx_crypto: Option<TlsMirrorDirectionCrypto> = None;
     let mut pending_stream = Some(Box::new(TlsMirrorChannelStream {
-        tx: app_tx,
+        tx: Some(app_tx),
         rx: app_rx,
         rx_buf: BytesMut::new(),
         eof: false,
     }) as BoxedTransportStream);
+    let mut origin_write_closed = false;
 
     while let Ok(Some(mut rec)) = CarrierTlsRecord::read_from(&mut c_read).await {
-        if let Some(decrypted) = c2s_rx_crypto.process_inbound_record(&mut rec) {
-            if !activated {
-                activated = true;
-                if let Some(s) = pending_stream.take() {
-                    on_conn(s, meta.clone());
+        if rec.record_type == TLS_CONTENT_HANDSHAKE {
+            if let Ok(cr) = extract_client_hello_random(&rec.fragment) {
+                hs_collector.record_client_random(cr);
+            }
+        }
+        if c2s_rx_crypto.is_none() {
+            if let Some(hs) = *hs_rx_c2s.borrow_and_update() {
+                let exp = is_tls12_explicit_nonce_suite(hs.cipher_suite, &explicit_suites);
+                c2s_rx_crypto = Some(TlsMirrorDirectionCrypto::derive(
+                    &primary_key,
+                    &hs.client_random,
+                    &hs.server_random,
+                    ":c2s",
+                    watermark_enabled,
+                    exp,
+                ));
+            }
+        }
+
+        if let Some(ref mut crypto) = c2s_rx_crypto {
+            if let Some(decrypted) = crypto.process_inbound_record(&mut rec) {
+                if !activated_flag.swap(true, Ordering::AcqRel) {
+                    if let Some(s) = pending_stream.take() {
+                        on_conn(s, meta.clone());
+                    }
                 }
-            }
-            let data = if padding_enabled {
-                let Some(u) = unpack_padded(&decrypted) else {
-                    continue;
+                let data = if padding_enabled {
+                    let Some(u) = unpack_padded(&decrypted) else {
+                        continue;
+                    };
+                    u.to_vec()
+                } else {
+                    decrypted
                 };
-                u.to_vec()
-            } else {
-                decrypted
-            };
-            if !data.is_empty() && app_rx_tx.send(data).await.is_err() {
-                break;
+                if !data.is_empty() && app_rx_tx.send(data).await.is_err() {
+                    break;
+                }
+                continue;
             }
-        } else if o_write.write_all(&rec.encode()).await.is_err() {
-            break;
+        }
+        if !origin_write_closed
+            && (o_write.write_all(&rec.encode()).await.is_err()
+                || o_write.flush().await.is_err())
+        {
+            // Origin closed early — stop writing carrier records to origin, keep covert C2S alive!
+            origin_write_closed = true;
         }
     }
     let _ = o_write.shutdown().await;
@@ -889,6 +1301,10 @@ async fn run_carrier_mitm_server_session(
 impl TransportPlugin for TlsMirrorEngine {
     fn protocol_name(&self) -> &'static str {
         "tlsmirror"
+    }
+
+    fn handles_own_security(&self) -> bool {
+        true
     }
 
     async fn dial_stream(
@@ -971,7 +1387,7 @@ impl TransportPlugin for TlsMirrorEngine {
                                     .await;
                                 }
                             } else {
-                                // Standalone direct mode
+                                // Standalone direct mode backed by real in-process carrier TLS server
                                 let any = v2ray_proto::pack_any(&mcfg);
                                 if let Ok((s, m)) = TlsMirrorEngine
                                     .wrap_server(client_conn, meta, &any, &env_c, &inst_c)
@@ -1149,6 +1565,152 @@ mod tests {
         let mut echoed = [0u8; 15];
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"tlsmirror-live!");
+        client.shutdown().await.unwrap();
+        assert!(client.write(b"x").await.is_err());
         listener.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_tlsmirror_real_carrier_mitm_and_origin_early_eof_survival() {
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        // 1. Real pure-Rust HTTPS origin server that completes a genuine TLS 1.3 handshake,
+        //    sends an encrypted HTTPS greeting, and IMMEDIATELY closes (early EOF)!
+        let origin_tls_cfg = tls::build_rustls_server_config(
+            &TlsConfig {
+                next_protocol: vec!["http/1.1".into()],
+                ..Default::default()
+            },
+            Some("carrier.origin.test"),
+        )
+        .unwrap();
+        let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+        let origin_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_ln.local_addr().unwrap();
+        let origin_handshake_done = Arc::new(AtomicBool::new(false));
+        let origin_eof_sent = Arc::new(tokio::sync::Notify::new());
+        let hs_flag = Arc::clone(&origin_handshake_done);
+        let eof_notify = Arc::clone(&origin_eof_sent);
+
+        let origin_task = tokio::spawn(async move {
+            let (tcp, _) = origin_ln.accept().await.unwrap();
+            let mut tls_srv = origin_acceptor
+                .accept(tcp)
+                .await
+                .expect("origin must complete REAL TLS handshake with carrier client");
+            hs_flag.store(true, Ordering::Release);
+            tls_srv
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+            tls_srv.flush().await.unwrap();
+            // Immediately close origin TLS + TCP socket (early EOF!)
+            let _ = tls_srv.shutdown().await;
+            drop(tls_srv);
+            eof_notify.notify_waiters();
+        });
+
+        // 2. TLSMirror MITM server forwarding carrier traffic to the real origin
+        let srv_mirror_cfg = TlsMirrorConfig {
+            primary_key: vec![0x99u8; 32],
+            forward_address: "127.0.0.1".into(),
+            forward_port: u32::from(origin_addr.port()),
+            sequence_watermarking_enabled: true,
+            transport_layer_padding: Some(TransportLayerPadding { enabled: true }),
+            ..Default::default()
+        };
+        let srv_sc = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&srv_mirror_cfg)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mitm_ln = internet::listen_stream(
+            Destination::tcp(Address::localhost_v4(), 0),
+            Some(&srv_sc),
+            &env,
+            &inst.handle(),
+            Arc::new(|mut stream, _meta| {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16];
+                    for _ in 0..2 {
+                        stream.read_exact(&mut buf).await.unwrap();
+                        stream.write_all(&buf).await.unwrap();
+                    }
+                    stream.shutdown().await.unwrap();
+                });
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mitm_addr = mitm_ln.local_addr().unwrap();
+
+        // 3. Client dials TLSMirror MITM server (drives real tokio-rustls carrier handshake!)
+        let cli_mirror_cfg = TlsMirrorConfig {
+            primary_key: vec![0x99u8; 32],
+            sequence_watermarking_enabled: true,
+            transport_layer_padding: Some(TransportLayerPadding { enabled: true }),
+            ..Default::default()
+        };
+        let cli_sc = StreamConfig {
+            protocol_name: "tlsmirror".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "tlsmirror".into(),
+                settings: Some(pack_any(&cli_mirror_cfg)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (mut client, cli_meta) = internet::dial_stream(
+            &SessionContext::new(),
+            Destination::from_socket_addr(Network::Tcp, mitm_addr),
+            Some(&cli_sc),
+            &env,
+            &inst.handle(),
+        )
+        .await
+        .unwrap();
+
+        // Wait for the real origin to finish its handshake and send early EOF!
+        origin_task.await.unwrap();
+        assert!(origin_handshake_done.load(Ordering::Acquire));
+        assert_eq!(cli_meta.negotiated_alpn.as_deref(), Some("http/1.1"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 4. Covert tunnel MUST stay alive and exchange multiple bidirectional frames even after origin EOF!
+        for msg in [b"after-origin-eof", b"round-two-alive!"] {
+            client.write_all(msg).await.unwrap();
+            let mut reply = [0u8; 16];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                client.read_exact(&mut reply),
+            )
+            .await
+            .expect("covert tunnel must survive early origin EOF")
+            .unwrap();
+            assert_eq!(&reply, msg);
+        }
+
+        // Clean EOF after server shutdown
+        let mut tail = [0u8; 4];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut tail))
+            .await
+            .expect("peer shutdown must deliver EOF")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        client.shutdown().await.unwrap();
+        mitm_ln.close().await.unwrap();
     }
 }

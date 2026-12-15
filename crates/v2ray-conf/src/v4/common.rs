@@ -506,9 +506,42 @@ pub fn normalize_fallback_entry(
 }
 
 fn split_host_port_valid(s: &str) -> bool {
-    if let Some((_, port_str)) = s.rsplit_once(':') {
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, port_str)) = rest.split_once("]:") {
+            return !host.is_empty()
+                && !host.contains('[')
+                && !host.contains(']')
+                && port_str.parse::<u16>().is_ok();
+        }
+        return false;
+    }
+    if let Some((host, port_str)) = s.split_once(':') {
+        if host.contains(':')
+            || host.contains('[')
+            || host.contains(']')
+            || port_str.contains(':')
+        {
+            return false;
+        }
         port_str.parse::<u16>().is_ok()
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_host_port_valid_ipv6() {
+        assert!(split_host_port_valid("127.0.0.1:80"));
+        assert!(split_host_port_valid("[::1]:80"));
+        assert!(split_host_port_valid("[2001:db8::1]:443"));
+        assert!(split_host_port_valid("example.com:8080"));
+        assert!(!split_host_port_valid("::1"));
+        assert!(!split_host_port_valid("2001:db8::80"));
+        assert!(!split_host_port_valid("[::1]"));
+        assert!(!split_host_port_valid("example.com:70000"));
     }
 }

@@ -155,11 +155,20 @@ pub struct DefaultRouter {
 
 impl DefaultRouter {
     pub fn from_instance(cfg: &RouterConfig, instance: InstanceHandle) -> V2Result<Self> {
+        Self::from_instance_with_fs(cfg, instance, None)
+    }
+
+    pub fn from_instance_with_fs(
+        cfg: &RouterConfig,
+        instance: InstanceHandle,
+        fs: Option<&dyn v2ray_core::FileSystemCapability>,
+    ) -> V2Result<Self> {
         Self::build_internal(
             cfg,
             DnsSource::Kernel(instance.clone()),
             OutboundSelectorSource::Kernel(instance.clone()),
             ObservatorySource::Kernel(instance),
+            fs,
         )
     }
 
@@ -174,6 +183,7 @@ impl DefaultRouter {
             DnsSource::Direct(dns),
             OutboundSelectorSource::Direct(outbound_manager),
             ObservatorySource::Direct(observatory),
+            None,
         )
     }
 
@@ -182,6 +192,7 @@ impl DefaultRouter {
         dns: DnsSource,
         selector_source: OutboundSelectorSource,
         observatory: ObservatorySource,
+        fs: Option<&dyn v2ray_core::FileSystemCapability>,
     ) -> V2Result<Self> {
         let domain_strategy =
             DomainStrategy::try_from(cfg.domain_strategy).unwrap_or(DomainStrategy::AsIs);
@@ -207,7 +218,8 @@ impl DefaultRouter {
         let mut has_any_target_geoip_rule = false;
 
         for r in &cfg.rule {
-            let (conditions, has_target_geoip) = build_rule_conditions(r)?;
+            let (conditions, has_target_geoip) =
+                condition::build_rule_conditions_with_fs(r, fs)?;
             if has_target_geoip {
                 has_any_target_geoip_rule = true;
             }
@@ -337,6 +349,27 @@ impl Router for DefaultRouter {
 
         Err(V2Error::NoRoute)
     }
+
+    async fn get_balancer_info(&self, tag: &str) -> V2Result<Vec<String>> {
+        let bal = self
+            .balancers
+            .get(tag)
+            .ok_or_else(|| V2Error::NotFound(format!("balancer `{tag}` not found")))?;
+        if let Some(overridden) = bal.override_target() {
+            return Ok(vec![overridden.to_string()]);
+        }
+        let targets = bal.principle_targets().await?;
+        Ok(targets.into_iter().map(|t| t.to_string()).collect())
+    }
+
+    async fn override_balancer_target(&self, tag: &str, target: &str) -> V2Result<()> {
+        let opt = if target.is_empty() {
+            None
+        } else {
+            Some(target)
+        };
+        self.set_override_target(tag, opt)
+    }
 }
 
 #[allow(deprecated)]
@@ -405,9 +438,13 @@ pub fn register(reg: &mut ComponentRegistry) {
         Ok(pack_any(&canonical))
     });
 
-    reg.register_app(RouterConfig::full_name(), |any, _env, handle| {
+    reg.register_app(RouterConfig::full_name(), |any, env, handle| {
         let cfg: RouterConfig = unpack_any(any)?;
-        let router = Arc::new(DefaultRouter::from_instance(&cfg, handle.clone())?);
+        let router = Arc::new(DefaultRouter::from_instance_with_fs(
+            &cfg,
+            handle.clone(),
+            Some(env.fs().as_ref()),
+        )?);
         handle.add_feature::<dyn Router>(Arc::clone(&router) as _, router)
     });
 }

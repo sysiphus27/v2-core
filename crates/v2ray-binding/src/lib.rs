@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

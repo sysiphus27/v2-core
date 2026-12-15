@@ -15,10 +15,10 @@ use async_trait::async_trait;
 use prost_types::Any;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     ActivityTimer, Address, ConnectionMeta, Destination, InboundSessionInfo, IoBuffer, Link,
@@ -505,50 +505,62 @@ impl SocksInbound {
         let policy = self.policy();
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
-        let (mut c_read, c_write) = tokio::io::split(conn);
-        let shared_write = Arc::new(AsyncMutex::new(c_write));
-        let sw_cb = Arc::clone(&shared_write);
-        let t_cb = timer.clone();
+        let half_closed = Arc::new(AtomicBool::new(false));
+        let (mut c_read, mut c_write) = tokio::io::split(conn);
 
-        let relay = InboundUdpRelay::new(
-            ctx.clone(),
-            dispatcher,
-            self.packet_encoding,
-            move |src_dest, payload| {
-                t_cb.update();
-                if let Ok(pkt) = encode_socks5_udp_packet(&src_dest, &payload) {
-                    let sw = Arc::clone(&sw_cb);
-                    tokio::spawn(async move {
-                        let mut g = sw.lock().await;
-                        let _ = g.write_all(&pkt).await;
-                        let _ = g.flush().await;
-                    });
-                }
-            },
-        );
+        let (relay, mut resp_rx) =
+            InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, self.packet_encoding);
 
-        let loop_fut = async {
+        let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
+        let uplink = async {
             let mut buf = vec![0u8; 65536];
             loop {
                 let n = c_read.read(&mut buf).await?;
                 if n == 0 {
-                    return Ok::<(), V2Error>(());
+                    break;
                 }
-                timer.update();
+                t1.update();
                 if let Ok((dest, payload)) = decode_socks5_udp_packet(&buf[..n]) {
                     if !payload.is_empty() {
                         let _ = relay.dispatch_packet(dest, payload).await;
                     }
                 }
             }
+            relay.close_uplinks().await;
+            hc1.store(true, Ordering::Release);
+            t1.set_timeout(policy.timeouts.downlink_only);
+            Ok::<(), V2Error>(())
+        };
+
+        let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
+        let downlink = async {
+            while let Some((src_dest, payload)) = resp_rx.recv().await {
+                t2.update();
+                if let Ok(pkt) = encode_socks5_udp_packet(&src_dest, &payload) {
+                    c_write.write_all(&pkt).await?;
+                    c_write.flush().await?;
+                }
+            }
+            hc2.store(true, Ordering::Release);
+            t2.set_timeout(policy.timeouts.uplink_only);
+            Ok::<(), V2Error>(())
         };
 
         let res = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
-            r = loop_fut => r,
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
+            r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
+        drop(relay);
         res
     }
 }
@@ -562,29 +574,39 @@ async fn run_ephemeral_socks5_udp_socket(
     let client_peer: Arc<parking_lot::RwLock<Option<SocketAddr>>> =
         Arc::new(parking_lot::RwLock::new(None));
     let peer_cb = Arc::clone(&client_peer);
-    let sock_cb = Arc::clone(&sock);
+    let sock_tx = Arc::clone(&sock);
 
-    let relay = InboundUdpRelay::new(ctx, dispatcher, encoding, move |src_dest, payload| {
-        let Some(peer) = *peer_cb.read() else {
-            return;
-        };
-        if let Ok(pkt) = encode_socks5_udp_packet(&src_dest, &payload) {
-            let s = Arc::clone(&sock_cb);
-            tokio::spawn(async move {
-                let _ = s.send_to(&pkt, peer).await;
-            });
-        }
-    });
+    let (relay, mut resp_rx) = InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, encoding);
 
-    let mut buf = vec![0u8; 65536];
-    while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-        *client_peer.write() = Some(from);
-        if let Ok((dest, payload)) = decode_socks5_udp_packet(&buf[..n]) {
-            if !payload.is_empty() {
-                let _ = relay.dispatch_packet(dest, payload).await;
+    let downlink = async {
+        while let Some((src_dest, payload)) = resp_rx.recv().await {
+            let Some(peer) = *peer_cb.read() else {
+                continue;
+            };
+            if let Ok(pkt) = encode_socks5_udp_packet(&src_dest, &payload) {
+                let _ = sock_tx.send_to(&pkt, peer).await;
             }
         }
+    };
+
+    let uplink = async {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            *client_peer.write() = Some(from);
+            if let Ok((dest, payload)) = decode_socks5_udp_packet(&buf[..n]) {
+                if !payload.is_empty() {
+                    let _ = relay.dispatch_packet(dest, payload).await;
+                }
+            }
+        }
+        relay.close_uplinks().await;
+    };
+
+    tokio::select! {
+        () = ctx.cancel.cancelled() => {}
+        _ = async { tokio::join!(uplink, downlink) } => {}
     }
+    drop(relay);
 }
 
 #[async_trait]
@@ -599,12 +621,22 @@ impl InboundProxy for SocksInbound {
 
     async fn process(
         &self,
-        ctx: SessionContext,
+        mut ctx: SessionContext,
         network: Network,
         conn: BoxedTransportStream,
         meta: ConnectionMeta,
         dispatcher: Arc<dyn Dispatcher>,
     ) -> V2Result<()> {
+        let inb = ctx
+            .inbound
+            .get_or_insert_with(|| InboundSessionInfo::new(""));
+        if inb.source.is_none() {
+            inb.source = meta
+                .remote_addr
+                .map(|sa| Destination::from_socket_addr(network, sa));
+        }
+        inb.user_level = self.user_level;
+
         match network {
             Network::Tcp | Network::Unix => self.process_tcp(ctx, conn, meta, dispatcher).await,
             Network::Udp => self.process_udp(ctx, conn, dispatcher).await,
@@ -780,11 +812,13 @@ impl OutboundProxy for SocksOutbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut u_read, mut u_write) = tokio::io::split(udp_conn);
 
-        if let Some(mut pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
-            let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target).unwrap();
+        if let Some(pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
+            let pa_down = pa.clone();
             let t1 = timer.clone();
+            let hc1 = Arc::clone(&half_closed);
             let uplink = async {
                 while let Some((sa, payload)) = pa.recv_packet().await? {
                     t1.update();
@@ -793,10 +827,12 @@ impl OutboundProxy for SocksOutbound {
                     u_write.write_all(&pkt).await?;
                     u_write.flush().await?;
                 }
+                hc1.store(true, Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
                 Ok::<(), V2Error>(())
             };
             let t2 = timer.clone();
+            let hc2 = Arc::clone(&half_closed);
             let downlink = async {
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -812,13 +848,20 @@ impl OutboundProxy for SocksOutbound {
                     }
                 }
                 link.writer.close();
+                hc2.store(true, Ordering::Release);
                 t2.set_timeout(policy.timeouts.uplink_only);
                 Ok::<(), V2Error>(())
             };
             let mut eof_probe = [0u8; 16];
             let outcome = tokio::select! {
                 () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if half_closed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(V2Error::Timeout)
+                    }
+                }
                 _ = conn.read(&mut eof_probe) => Ok(()),
                 r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
             };
@@ -826,6 +869,9 @@ impl OutboundProxy for SocksOutbound {
             if outcome.is_err() {
                 link.reader.interrupt();
                 link.writer.interrupt();
+            } else {
+                link.writer.close();
+                link.reader.interrupt();
             }
             return outcome;
         }
@@ -833,6 +879,7 @@ impl OutboundProxy for SocksOutbound {
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
         let uplink = async {
             while let Some(mb) = l_reader.read_multi_buffer().await? {
                 t1.update();
@@ -845,10 +892,12 @@ impl OutboundProxy for SocksOutbound {
                     }
                 }
             }
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let downlink = async {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -866,6 +915,7 @@ impl OutboundProxy for SocksOutbound {
                 }
             }
             l_writer.close();
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
@@ -873,7 +923,13 @@ impl OutboundProxy for SocksOutbound {
         let mut eof_probe = [0u8; 16];
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             _ = conn.read(&mut eof_probe) => Ok(()),
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
@@ -883,6 +939,7 @@ impl OutboundProxy for SocksOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }

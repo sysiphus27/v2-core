@@ -33,7 +33,9 @@ pub fn mux_cool_destination() -> Destination {
 
 #[inline]
 pub fn is_mux_cool_destination(dest: &Destination) -> bool {
-    dest.port == MUX_COOL_PORT && dest.address.as_domain() == Some(MUX_COOL_DOMAIN)
+    dest.address
+        .as_domain()
+        .is_some_and(|d| d.eq_ignore_ascii_case(MUX_COOL_DOMAIN))
 }
 
 #[cfg(test)]

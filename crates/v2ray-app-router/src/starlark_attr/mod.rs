@@ -1060,7 +1060,7 @@ fn eval_builtin_func<'a>(
                 return Err(());
             }
             let len = match eval_expr(&args[0], attrs)? {
-                StarVal::Str(s) => s.len(),
+                StarVal::Str(s) => s.chars().count(),
                 StarVal::List(v) => v.len(),
                 StarVal::AttrsRef(m) => m.len(),
                 StarVal::Dict(d) => d.len(),
@@ -1318,6 +1318,9 @@ fn eval_str_method<'a>(s: &str, method: &str, args: &[StarVal<'a>]) -> Result<St
                 ))
             } else if args.len() == 1 {
                 let sep = args[0].as_str()?;
+                if sep.is_empty() {
+                    return Err(());
+                }
                 Ok(StarVal::List(
                     s.split(sep).map(|p| StarVal::Str(p.to_owned())).collect(),
                 ))

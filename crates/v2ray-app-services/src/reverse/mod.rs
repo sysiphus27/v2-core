@@ -6,9 +6,9 @@ use prost::Message;
 use prost_types::Any;
 use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
@@ -31,6 +31,8 @@ pub const REVERSE_INTERNAL_DOMAIN: &str = "reverse.internal.v2fly.org";
 pub const REVERSE_DRAIN_THRESHOLD: u32 = 256;
 /// Heartbeat & Bridge worker monitor period (`2s`).
 pub const REVERSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// Idle worker expiration timeout matching Go `common/mux/client.go` (`16s`).
+pub const REVERSE_IDLE_TIMEOUT: Duration = Duration::from_secs(16);
 
 pub trait ReverseServiceSlot: Feature {}
 
@@ -84,6 +86,7 @@ const MUX_STATUS_PING: u8 = 0x04;
 const MUX_OPT_DATA: u8 = 0x01;
 const MUX_OPT_ERROR: u8 = 0x02;
 const MUX_MAX_TCP_CHUNK: usize = 8192;
+const MUX_MAX_UDP_CHUNK: usize = 65535;
 
 #[derive(Debug, Clone)]
 struct MuxFrame {
@@ -237,16 +240,24 @@ async fn read_mux_frame<R: tokio::io::AsyncRead + Unpin>(
 pub struct ReverseMuxClient {
     tx: tokio::sync::mpsc::Sender<BytesMut>,
     sessions: Arc<DashMap<u16, PipeWriter>>,
-    next_id: AtomicU16,
+    next_id: AtomicU64,
     total_conns: AtomicU32,
     closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    last_activity: Arc<Mutex<Instant>>,
 }
 
 impl ReverseMuxClient {
     pub fn spawn(tunnel_link: Link) -> Arc<Self> {
+        Self::spawn_with_idle_timeout(tunnel_link, REVERSE_IDLE_TIMEOUT)
+    }
+
+    pub fn spawn_with_idle_timeout(tunnel_link: Link, idle_timeout: Duration) -> Arc<Self> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BytesMut>(256);
         let sessions: Arc<DashMap<u16, PipeWriter>> = Arc::new(DashMap::new());
         let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
 
         let Link {
             reader: tunnel_r,
@@ -259,80 +270,123 @@ impl ReverseMuxClient {
         });
 
         let closed_w = Arc::clone(&closed);
+        let cancel_w = cancel.clone();
+        let act_w = Arc::clone(&last_activity);
         tokio::spawn(async move {
-            while let Some(buf) = rx.recv().await {
-                if tunnel_w
-                    .write_multi_buffer(multi_buffer_from_slice(&buf))
-                    .await
-                    .is_err()
-                {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    maybe_buf = rx.recv() => {
+                        let Some(buf) = maybe_buf else { break };
+                        *act_w.lock() = Instant::now();
+                        if tunnel_w
+                            .write_multi_buffer(multi_buffer_from_slice(&buf))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
             closed_w.store(true, Ordering::Release);
+            cancel_w.cancel();
             tunnel_w.close();
         });
 
         let sessions_r = Arc::clone(&sessions);
         let tx_rst = tx.clone();
         let closed_r = Arc::clone(&closed);
+        let cancel_r = cancel.clone();
+        let act_r = Arc::clone(&last_activity);
         tokio::spawn(async move {
-            while let Ok(Some(frame)) = read_mux_frame(&mut rd).await {
-                match frame.status {
-                    MUX_STATUS_KEEP => {
-                        if let Some(writer) = sessions_r.get(&frame.session_id).map(|w| w.clone()) {
-                            if !frame.payload.is_empty() {
-                                let _ = writer
-                                    .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
-                                    .await;
+            loop {
+                tokio::select! {
+                    _ = cancel_r.cancelled() => break,
+                    res = read_mux_frame(&mut rd) => {
+                        let Ok(Some(frame)) = res else { break };
+                        *act_r.lock() = Instant::now();
+                        match frame.status {
+                            MUX_STATUS_KEEP => {
+                                if let Some(writer) = sessions_r.get(&frame.session_id).map(|w| w.clone()) {
+                                    if !frame.payload.is_empty() {
+                                        let _ = writer
+                                            .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
+                                            .await;
+                                    }
+                                } else {
+                                    let mut rst = BytesMut::new();
+                                    let _ = encode_mux_frame(
+                                        &MuxFrame {
+                                            session_id: frame.session_id,
+                                            status: MUX_STATUS_END,
+                                            option: MUX_OPT_ERROR,
+                                            target: None,
+                                            payload: Vec::new(),
+                                        },
+                                        &mut rst,
+                                    );
+                                    let _ = tx_rst.try_send(rst);
+                                }
                             }
-                        } else {
-                            // Unknown session: payload already drained by `read_mux_frame`, send reset End!
-                            let mut rst = BytesMut::new();
-                            let _ = encode_mux_frame(
-                                &MuxFrame {
-                                    session_id: frame.session_id,
-                                    status: MUX_STATUS_END,
-                                    option: MUX_OPT_ERROR,
-                                    target: None,
-                                    payload: Vec::new(),
-                                },
-                                &mut rst,
-                            );
-                            let _ = tx_rst.try_send(rst);
+                            MUX_STATUS_END => {
+                                if let Some((_, writer)) = sessions_r.remove(&frame.session_id) {
+                                    if !frame.payload.is_empty() {
+                                        let _ = writer
+                                            .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
+                                            .await;
+                                    }
+                                    if (frame.option & MUX_OPT_ERROR) != 0 {
+                                        writer.interrupt();
+                                    } else {
+                                        writer.close();
+                                    }
+                                }
+                            }
+                            MUX_STATUS_PING => {}
+                            _ => {}
                         }
                     }
-                    MUX_STATUS_END => {
-                        if let Some((_, writer)) = sessions_r.remove(&frame.session_id) {
-                            if !frame.payload.is_empty() {
-                                let _ = writer
-                                    .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
-                                    .await;
-                            }
-                            if (frame.option & MUX_OPT_ERROR) != 0 {
-                                writer.interrupt();
-                            } else {
-                                writer.close();
-                            }
-                        }
-                    }
-                    MUX_STATUS_PING => {}
-                    _ => {}
                 }
             }
             closed_r.store(true, Ordering::Release);
+            cancel_r.cancel();
             for entry in sessions_r.iter() {
                 entry.value().close();
             }
             sessions_r.clear();
         });
 
+        // 16s idle reaper closing unused reverse mux workers (`REV-P1-11`).
+        let sessions_idle = Arc::clone(&sessions);
+        let closed_idle = Arc::clone(&closed);
+        let cancel_idle = cancel.clone();
+        let act_idle = Arc::clone(&last_activity);
+        tokio::spawn(async move {
+            let check_every = (idle_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(2));
+            let mut ticker = tokio::time::interval(check_every);
+            loop {
+                tokio::select! {
+                    _ = cancel_idle.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if sessions_idle.is_empty() && act_idle.lock().elapsed() >= idle_timeout {
+                            closed_idle.store(true, Ordering::Release);
+                            cancel_idle.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         Arc::new(Self {
             tx,
             sessions,
-            next_id: AtomicU16::new(1),
+            next_id: AtomicU64::new(0),
             total_conns: AtomicU32::new(0),
             closed,
+            cancel,
+            last_activity,
         })
     }
 
@@ -351,13 +405,43 @@ impl ReverseMuxClient {
         self.closed.load(Ordering::Acquire)
     }
 
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        for entry in self.sessions.iter() {
+            entry.value().interrupt();
+        }
+        self.sessions.clear();
+    }
+
+    /// Collision-free `u16` session ID allocator reserving `id = 1` for the reverse control channel
+    /// and allocating data sessions across `2..=65535` without ever colliding with an active session.
+    fn allocate_and_insert_session(&self, is_control: bool, writer: PipeWriter) -> V2Result<u16> {
+        if is_control {
+            if let dashmap::mapref::entry::Entry::Vacant(v) = self.sessions.entry(1) {
+                v.insert(writer);
+                return Ok(1);
+            }
+        }
+        for _ in 0..65534 {
+            let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let candidate = ((seq % 65534) + 2) as u16;
+            if let dashmap::mapref::entry::Entry::Vacant(v) = self.sessions.entry(candidate) {
+                v.insert(writer);
+                return Ok(candidate);
+            }
+        }
+        Err(V2Error::other("reverse mux session ID space exhausted"))
+    }
+
     pub async fn open_subsession(&self, target: Destination, visitor_link: Link) -> V2Result<()> {
         if self.is_closed() {
             return Err(V2Error::PipeClosed);
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let is_control = is_reverse_control_destination(&target);
+        let id = self.allocate_and_insert_session(is_control, visitor_link.writer)?;
         self.total_conns.fetch_add(1, Ordering::Relaxed);
-        self.sessions.insert(id, visitor_link.writer);
+        *self.last_activity.lock() = Instant::now();
 
         let mut open_buf = BytesMut::new();
         encode_mux_frame(
@@ -370,40 +454,52 @@ impl ReverseMuxClient {
             },
             &mut open_buf,
         )?;
-        self.tx
-            .send(open_buf)
-            .await
-            .map_err(|_| V2Error::PipeClosed)?;
+        if self.tx.send(open_buf).await.is_err() {
+            self.sessions.remove(&id);
+            return Err(V2Error::PipeClosed);
+        }
 
         let tx_up = self.tx.clone();
         let sessions_ref = Arc::clone(&self.sessions);
+        let cancel_up = self.cancel.clone();
+        let act_up = Arc::clone(&self.last_activity);
         let reader = visitor_link.reader;
         let is_udp = target.network == Network::Udp;
 
         tokio::spawn(async move {
-            while let Ok(Some(mb)) = reader.read_multi_buffer().await {
-                for chunk in mb {
-                    let data = chunk.as_slice();
-                    let max_step = if is_udp { 2048 } else { MUX_MAX_TCP_CHUNK };
-                    for slice in data.chunks(max_step) {
-                        let mut fbuf = BytesMut::new();
-                        if encode_mux_frame(
-                            &MuxFrame {
-                                session_id: id,
-                                status: MUX_STATUS_KEEP,
-                                option: MUX_OPT_DATA,
-                                target: None,
-                                payload: slice.to_vec(),
-                            },
-                            &mut fbuf,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                        if tx_up.send(fbuf).await.is_err() {
-                            sessions_ref.remove(&id);
-                            return;
+            loop {
+                tokio::select! {
+                    _ = cancel_up.cancelled() => {
+                        sessions_ref.remove(&id);
+                        return;
+                    }
+                    read_res = reader.read_multi_buffer() => {
+                        let Ok(Some(mb)) = read_res else { break };
+                        *act_up.lock() = Instant::now();
+                        for chunk in mb {
+                            let data = chunk.as_slice();
+                            let max_step = if is_udp { MUX_MAX_UDP_CHUNK } else { MUX_MAX_TCP_CHUNK };
+                            for slice in data.chunks(max_step) {
+                                let mut fbuf = BytesMut::new();
+                                if encode_mux_frame(
+                                    &MuxFrame {
+                                        session_id: id,
+                                        status: MUX_STATUS_KEEP,
+                                        option: MUX_OPT_DATA,
+                                        target: None,
+                                        payload: slice.to_vec(),
+                                    },
+                                    &mut fbuf,
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                if tx_up.send(fbuf).await.is_err() {
+                                    sessions_ref.remove(&id);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -435,6 +531,8 @@ struct BridgeWorker {
     state: Arc<AtomicI32>,
     active_conns: Arc<AtomicU32>,
     closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    sessions: Arc<DashMap<u16, PipeWriter>>,
 }
 
 impl BridgeWorker {
@@ -442,6 +540,8 @@ impl BridgeWorker {
         let state = Arc::new(AtomicI32::new(ControlState::Active as i32));
         let active_conns = Arc::new(AtomicU32::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
 
         let Link {
             reader: tunnel_r,
@@ -455,201 +555,274 @@ impl BridgeWorker {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BytesMut>(256);
 
         let closed_w = Arc::clone(&closed);
+        let cancel_w = cancel.clone();
+        let act_w = Arc::clone(&last_activity);
         tokio::spawn(async move {
-            while let Some(buf) = rx.recv().await {
-                if tunnel_w
-                    .write_multi_buffer(multi_buffer_from_slice(&buf))
-                    .await
-                    .is_err()
-                {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    maybe_buf = rx.recv() => {
+                        let Some(buf) = maybe_buf else { break };
+                        *act_w.lock() = Instant::now();
+                        if tunnel_w
+                            .write_multi_buffer(multi_buffer_from_slice(&buf))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
             closed_w.store(true, Ordering::Release);
+            cancel_w.cancel();
             tunnel_w.close();
         });
 
         let sessions: Arc<DashMap<u16, PipeWriter>> = Arc::new(DashMap::new());
+        let sessions_main = Arc::clone(&sessions);
         let state_r = Arc::clone(&state);
         let active_r = Arc::clone(&active_conns);
         let closed_r = Arc::clone(&closed);
+        let cancel_r = cancel.clone();
+        let act_r = Arc::clone(&last_activity);
 
         tokio::spawn(async move {
-            while let Ok(Some(frame)) = read_mux_frame(&mut rd).await {
-                match frame.status {
-                    MUX_STATUS_NEW => {
-                        let Some(dest) = frame.target else {
-                            continue;
-                        };
-                        let id = frame.session_id;
-                        if is_reverse_control_destination(&dest) {
-                            let (ctrl_r, ctrl_w) = pipe(PipeOptions::with_size_limit(16 * 1024));
-                            sessions.insert(id, ctrl_w);
-                            if !frame.payload.is_empty() {
-                                if let Ok(ctl) = Control::decode(frame.payload.as_slice()) {
-                                    state_r.store(ctl.state, Ordering::Release);
-                                }
-                            }
-                            let st_clone = Arc::clone(&state_r);
-                            tokio::spawn(async move {
-                                while let Ok(Some(mb)) = ctrl_r.read_multi_buffer().await {
-                                    for b in mb {
-                                        if let Ok(ctl) = Control::decode(b.as_slice()) {
-                                            st_clone.store(ctl.state, Ordering::Release);
+            loop {
+                tokio::select! {
+                    _ = cancel_r.cancelled() => break,
+                    res = read_mux_frame(&mut rd) => {
+                        let Ok(Some(frame)) = res else { break };
+                        *act_r.lock() = Instant::now();
+                        match frame.status {
+                            MUX_STATUS_NEW => {
+                                let Some(dest) = frame.target else {
+                                    continue;
+                                };
+                                let id = frame.session_id;
+                                if is_reverse_control_destination(&dest) {
+                                    let (ctrl_r, ctrl_w) = pipe(PipeOptions::with_size_limit(16 * 1024));
+                                    sessions_main.insert(id, ctrl_w);
+                                    if !frame.payload.is_empty() {
+                                        if let Ok(ctl) = Control::decode(frame.payload.as_slice()) {
+                                            state_r.store(ctl.state, Ordering::Release);
                                         }
                                     }
-                                }
-                            });
-                            continue;
-                        }
-
-                        // Synchronously insert `sub_w` BEFORE spawning `disp.dispatch` so
-                        // back-to-back `MUX_STATUS_KEEP` / `MUX_STATUS_END` frames never race!
-                        let (sub_r, sub_w) = pipe(PipeOptions::default());
-                        sessions.insert(id, sub_w.clone());
-                        if !frame.payload.is_empty() {
-                            let _ = sub_w
-                                .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
-                                .await;
-                        }
-
-                        let mut sess_ctx = SessionContext::new();
-                        sess_ctx.inbound = Some(InboundSessionInfo::new(Arc::clone(&tag)));
-                        sess_ctx.outbound = Some(OutboundSessionInfo::new(dest.clone()));
-
-                        let disp = Arc::clone(&dispatcher);
-                        let tx_down = tx.clone();
-                        let sessions_map = Arc::clone(&sessions);
-                        let active_ctr = Arc::clone(&active_r);
-
-                        active_ctr.fetch_add(1, Ordering::Relaxed);
-                        tokio::spawn(async move {
-                            match disp.dispatch(sess_ctx, dest).await {
-                                Ok(target_link) => {
-                                    let target_w = target_link.writer;
-                                    let uplink_pump = async move {
-                                        while let Ok(Some(mb)) = sub_r.read_multi_buffer().await {
-                                            if target_w.write_multi_buffer(mb).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        target_w.close();
-                                    };
-
-                                    let reader = target_link.reader;
-                                    let downlink_pump = async {
-                                        while let Ok(Some(mb)) = reader.read_multi_buffer().await {
-                                            for chunk in mb {
-                                                for slice in
-                                                    chunk.as_slice().chunks(MUX_MAX_TCP_CHUNK)
-                                                {
-                                                    let mut fbuf = BytesMut::new();
-                                                    if encode_mux_frame(
-                                                        &MuxFrame {
-                                                            session_id: id,
-                                                            status: MUX_STATUS_KEEP,
-                                                            option: MUX_OPT_DATA,
-                                                            target: None,
-                                                            payload: slice.to_vec(),
-                                                        },
-                                                        &mut fbuf,
-                                                    )
-                                                    .is_ok()
-                                                        && tx_down.send(fbuf).await.is_err()
-                                                    {
-                                                        break;
+                                    let st_clone = Arc::clone(&state_r);
+                                    let cancel_ctrl = cancel_r.clone();
+                                    tokio::spawn(async move {
+                                        loop {
+                                            tokio::select! {
+                                                _ = cancel_ctrl.cancelled() => break,
+                                                read_res = ctrl_r.read_multi_buffer() => {
+                                                    let Ok(Some(mb)) = read_res else { break };
+                                                    for b in mb {
+                                                        if let Ok(ctl) = Control::decode(b.as_slice()) {
+                                                            st_clone.store(ctl.state, Ordering::Release);
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                        sessions_map.remove(&id);
-                                        let mut end_buf = BytesMut::new();
-                                        let _ = encode_mux_frame(
-                                            &MuxFrame {
-                                                session_id: id,
-                                                status: MUX_STATUS_END,
-                                                option: 0,
-                                                target: None,
-                                                payload: Vec::new(),
-                                            },
-                                            &mut end_buf,
-                                        );
-                                        let _ = tx_down.send(end_buf).await;
-                                    };
-
-                                    tokio::join!(uplink_pump, downlink_pump);
+                                    });
+                                    continue;
                                 }
-                                Err(_) => {
-                                    sessions_map.remove(&id);
-                                    sub_r.interrupt();
-                                    let mut err_buf = BytesMut::new();
+
+                                let is_udp = dest.network == Network::Udp;
+                                let (sub_r, sub_w) = pipe(PipeOptions::default());
+                                sessions_main.insert(id, sub_w.clone());
+                                if !frame.payload.is_empty() {
+                                    let _ = sub_w
+                                        .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
+                                        .await;
+                                }
+
+                                let mut sess_ctx = SessionContext::new();
+                                sess_ctx.inbound = Some(InboundSessionInfo::new(Arc::clone(&tag)));
+                                sess_ctx.outbound = Some(OutboundSessionInfo::new(dest.clone()));
+
+                                let disp = Arc::clone(&dispatcher);
+                                let tx_down = tx.clone();
+                                let sessions_map = Arc::clone(&sessions_main);
+                                let active_ctr = Arc::clone(&active_r);
+                                let cancel_sub = cancel_r.clone();
+
+                                active_ctr.fetch_add(1, Ordering::Relaxed);
+                                tokio::spawn(async move {
+                                    match disp.dispatch(sess_ctx, dest).await {
+                                        Ok(target_link) => {
+                                            let target_w = target_link.writer;
+                                            let c_up = cancel_sub.clone();
+                                            let uplink_pump = async move {
+                                                loop {
+                                                    tokio::select! {
+                                                        _ = c_up.cancelled() => break,
+                                                        r = sub_r.read_multi_buffer() => {
+                                                            let Ok(Some(mb)) = r else { break };
+                                                            if target_w.write_multi_buffer(mb).await.is_err() {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                target_w.close();
+                                            };
+
+                                            let reader = target_link.reader;
+                                            let c_dn = cancel_sub.clone();
+                                            let max_step = if is_udp { MUX_MAX_UDP_CHUNK } else { MUX_MAX_TCP_CHUNK };
+                                            let downlink_pump = async move {
+                                                loop {
+                                                    tokio::select! {
+                                                        _ = c_dn.cancelled() => break,
+                                                        r = reader.read_multi_buffer() => {
+                                                            let Ok(Some(mb)) = r else { break };
+                                                            for chunk in mb {
+                                                                for slice in chunk.as_slice().chunks(max_step) {
+                                                                    let mut fbuf = BytesMut::new();
+                                                                    if encode_mux_frame(
+                                                                        &MuxFrame {
+                                                                            session_id: id,
+                                                                            status: MUX_STATUS_KEEP,
+                                                                            option: MUX_OPT_DATA,
+                                                                            target: None,
+                                                                            payload: slice.to_vec(),
+                                                                        },
+                                                                        &mut fbuf,
+                                                                    )
+                                                                    .is_ok()
+                                                                        && tx_down.send(fbuf).await.is_err()
+                                                                    {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                sessions_map.remove(&id);
+                                                let mut end_buf = BytesMut::new();
+                                                let _ = encode_mux_frame(
+                                                    &MuxFrame {
+                                                        session_id: id,
+                                                        status: MUX_STATUS_END,
+                                                        option: 0,
+                                                        target: None,
+                                                        payload: Vec::new(),
+                                                    },
+                                                    &mut end_buf,
+                                                );
+                                                let _ = tx_down.send(end_buf).await;
+                                            };
+
+                                            tokio::join!(uplink_pump, downlink_pump);
+                                        }
+                                        Err(_) => {
+                                            sessions_map.remove(&id);
+                                            sub_r.interrupt();
+                                            let mut err_buf = BytesMut::new();
+                                            let _ = encode_mux_frame(
+                                                &MuxFrame {
+                                                    session_id: id,
+                                                    status: MUX_STATUS_END,
+                                                    option: MUX_OPT_ERROR,
+                                                    target: None,
+                                                    payload: Vec::new(),
+                                                },
+                                                &mut err_buf,
+                                            );
+                                            let _ = tx_down.send(err_buf).await;
+                                        }
+                                    }
+                                    active_ctr.fetch_sub(1, Ordering::Relaxed);
+                                });
+                            }
+                            MUX_STATUS_KEEP => {
+                                if let Some(writer) = sessions_main.get(&frame.session_id).map(|w| w.clone()) {
+                                    if !frame.payload.is_empty() {
+                                        let _ = writer
+                                            .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
+                                            .await;
+                                    }
+                                } else {
+                                    let mut rst = BytesMut::new();
                                     let _ = encode_mux_frame(
                                         &MuxFrame {
-                                            session_id: id,
+                                            session_id: frame.session_id,
                                             status: MUX_STATUS_END,
                                             option: MUX_OPT_ERROR,
                                             target: None,
                                             payload: Vec::new(),
                                         },
-                                        &mut err_buf,
+                                        &mut rst,
                                     );
-                                    let _ = tx_down.send(err_buf).await;
+                                    let _ = tx.try_send(rst);
                                 }
                             }
-                            active_ctr.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    MUX_STATUS_KEEP => {
-                        if let Some(writer) = sessions.get(&frame.session_id).map(|w| w.clone()) {
-                            if !frame.payload.is_empty() {
-                                let _ = writer
-                                    .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
-                                    .await;
+                            MUX_STATUS_END => {
+                                if let Some((_, writer)) = sessions_main.remove(&frame.session_id) {
+                                    if !frame.payload.is_empty() {
+                                        let _ = writer
+                                            .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
+                                            .await;
+                                    }
+                                    if (frame.option & MUX_OPT_ERROR) != 0 {
+                                        writer.interrupt();
+                                    } else {
+                                        writer.close();
+                                    }
+                                }
                             }
-                        } else {
-                            let mut rst = BytesMut::new();
-                            let _ = encode_mux_frame(
-                                &MuxFrame {
-                                    session_id: frame.session_id,
-                                    status: MUX_STATUS_END,
-                                    option: MUX_OPT_ERROR,
-                                    target: None,
-                                    payload: Vec::new(),
-                                },
-                                &mut rst,
-                            );
-                            let _ = tx.try_send(rst);
+                            _ => {}
                         }
                     }
-                    MUX_STATUS_END => {
-                        if let Some((_, writer)) = sessions.remove(&frame.session_id) {
-                            if !frame.payload.is_empty() {
-                                let _ = writer
-                                    .write_multi_buffer(multi_buffer_from_slice(&frame.payload))
-                                    .await;
-                            }
-                            if (frame.option & MUX_OPT_ERROR) != 0 {
-                                writer.interrupt();
-                            } else {
-                                writer.close();
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
             closed_r.store(true, Ordering::Release);
-            for entry in sessions.iter() {
+            cancel_r.cancel();
+            for entry in sessions_main.iter() {
                 entry.value().close();
             }
-            sessions.clear();
+            sessions_main.clear();
+        });
+
+        // 16s idle reaper closing unused bridge workers (`REV-P1-11`).
+        let sessions_idle = Arc::clone(&sessions);
+        let closed_idle = Arc::clone(&closed);
+        let cancel_idle = cancel.clone();
+        let act_idle = Arc::clone(&last_activity);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = cancel_idle.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if sessions_idle.is_empty() && act_idle.lock().elapsed() >= REVERSE_IDLE_TIMEOUT {
+                            closed_idle.store(true, Ordering::Release);
+                            cancel_idle.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
         });
 
         Arc::new(Self {
             state,
             active_conns,
             closed,
+            cancel,
+            sessions,
         })
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        for entry in self.sessions.iter() {
+            entry.value().interrupt();
+        }
+        self.sessions.clear();
     }
 
     #[inline]
@@ -737,7 +910,10 @@ impl Bridge {
 
     pub fn close(&self) {
         self.cancel.cancel();
-        self.workers.lock().clear();
+        let workers: Vec<Arc<BridgeWorker>> = self.workers.lock().drain(..).collect();
+        for w in workers {
+            w.close();
+        }
     }
 }
 
@@ -889,6 +1065,7 @@ impl Portal {
         let mut g = self.workers.lock();
         for w in g.drain(..) {
             w.cancel.cancel();
+            w.client.close();
         }
     }
 }
@@ -1120,6 +1297,85 @@ mod tests {
             v2ray_common::multi_buffer_to_vec(&echoed),
             b"reverse-ping-payload"
         );
+
+        bridge.close();
+        portal.close_all();
+    }
+
+    #[tokio::test]
+    async fn test_rev_p1_11_collision_free_ids_idle_timeout_and_large_udp() {
+        // 1. Idle timeout automatically closes unused ReverseMuxClient
+        let (a, _b) = link_pair(PipeOptions::default());
+        let idle_client = ReverseMuxClient::spawn_with_idle_timeout(a, Duration::from_millis(80));
+        assert!(!idle_client.is_closed());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(idle_client.is_closed());
+
+        // 2. Session ID allocator reserves id=1 for control and never collides with active sessions across wraparound
+        let (c_side, _s_side) = link_pair(PipeOptions::default());
+        let client = ReverseMuxClient::spawn(c_side);
+        let (_, w_ctrl) = pipe(PipeOptions::default());
+        let ctrl_id = client.allocate_and_insert_session(true, w_ctrl).unwrap();
+        assert_eq!(ctrl_id, 1);
+        // Simulate counter near 65534 wraparound
+        client.next_id.store(65533, Ordering::Relaxed);
+        let (_, w1) = pipe(PipeOptions::default());
+        let (_, w2) = pipe(PipeOptions::default());
+        let id1 = client.allocate_and_insert_session(false, w1).unwrap();
+        let id2 = client.allocate_and_insert_session(false, w2).unwrap();
+        assert_ne!(id1, 1);
+        assert_ne!(id2, 1);
+        assert_ne!(id1, id2);
+        client.close();
+
+        // 3. Large UDP datagram (4096B > 2048B) is preserved intact through Reverse Bridge/Portal
+        let portal = Portal::new(&PortalConfig {
+            tag: "portal-udp".into(),
+            domain: "private.reverse.test".into(),
+        })
+        .unwrap();
+        let disp: Arc<dyn Dispatcher> = Arc::new(EchoAndTunnelDispatcher {
+            portal: Arc::clone(&portal),
+        });
+        let bridge = Bridge::new(
+            &BridgeConfig {
+                tag: "bridge-udp".into(),
+                domain: "private.reverse.test".into(),
+            },
+            disp,
+        )
+        .unwrap();
+        bridge.monitor_once().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let (visitor_client, visitor_portal) = link_pair(PipeOptions::default());
+        let mut ext_ctx = SessionContext::new();
+        ext_ctx.outbound = Some(OutboundSessionInfo::new(Destination::udp(
+            Address::parse("10.0.0.5"),
+            5353,
+        )));
+        portal
+            .handle_connection(ext_ctx, visitor_portal)
+            .await
+            .unwrap();
+
+        let big_udp = vec![0xABu8; 4096];
+        visitor_client
+            .writer
+            .write_multi_buffer(multi_buffer_from_slice(&big_udp))
+            .await
+            .unwrap();
+        visitor_client.writer.close();
+
+        let echoed = tokio::time::timeout(
+            Duration::from_secs(2),
+            visitor_client.reader.read_multi_buffer(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(v2ray_common::multi_buffer_to_vec(&echoed), big_udp);
 
         bridge.close();
         portal.close_all();

@@ -95,7 +95,9 @@ use v2ray_proto::v2ray::core::app::{
     },
 };
 
-pub trait CommanderSlot: Feature {}
+pub trait CommanderSlot: Feature {
+    fn enabled_services(&self) -> &[Any];
+}
 impl FeatureSlotTag for dyn CommanderSlot {
     const SLOT_NAME: &'static str = "v2ray.core.app.commander.Service";
 }
@@ -427,7 +429,49 @@ impl StatsService for GrpcStatsSvc {
 }
 
 fn read_linux_proc_memory() -> (u64, u64) {
+    // Parse `/proc/self/status` `VmRSS:` and `VmSize:` (reported in KiB regardless of kernel page size).
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let mut rss_kib = None;
+        let mut vm_kib = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok());
+            } else if let Some(rest) = line.strip_prefix("VmSize:") {
+                vm_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+            if rss_kib.is_some() && vm_kib.is_some() {
+                break;
+            }
+        }
+        if rss_kib.is_some() || vm_kib.is_some() {
+            return (
+                rss_kib.unwrap_or(0).saturating_mul(1024),
+                vm_kib.unwrap_or(0).saturating_mul(1024),
+            );
+        }
+    }
+
+    // Fallback: `/proc/self/statm` with kernel page size read from `/proc/self/smaps` (`KernelPageSize:`).
     if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+        let page_size = std::fs::read_to_string("/proc/self/smaps")
+            .ok()
+            .and_then(|smaps| {
+                smaps.lines().find_map(|line| {
+                    line.strip_prefix("KernelPageSize:")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|kib| kib.saturating_mul(1024))
+                })
+            })
+            .filter(|&ps| ps > 0)
+            .unwrap_or(4096);
+
         let mut parts = statm.split_whitespace();
         let vm_pages = parts
             .next()
@@ -437,7 +481,10 @@ fn read_linux_proc_memory() -> (u64, u64) {
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        return (rss_pages * 4096, vm_pages * 4096);
+        return (
+            rss_pages.saturating_mul(page_size),
+            vm_pages.saturating_mul(page_size),
+        );
     }
     (0, 0)
 }
@@ -508,15 +555,10 @@ impl RoutingService for GrpcRoutingSvc {
             .await
             .map_err(v2err_to_status)?;
 
-        let mut final_target = picked.target_tag.to_string();
+        let final_target = picked.target_tag.to_string();
         let mut group_tags = Vec::new();
         if let Some(btag) = &picked.balancing_tag {
             group_tags.push(btag.to_string());
-            if let Some(ov) = self.overrides.get(btag.as_ref()) {
-                if !ov.is_empty() {
-                    final_target = ov.clone();
-                }
-            }
         }
 
         let mut out = pb_in;
@@ -533,20 +575,18 @@ impl RoutingService for GrpcRoutingSvc {
         request: Request<GetBalancerInfoRequest>,
     ) -> Result<Response<GetBalancerInfoResponse>, Status> {
         let tag = request.into_inner().tag;
+        let router = self
+            .handle
+            .get_feature::<dyn Router>()
+            .ok_or_else(|| Status::unavailable("Router feature not available"))?;
+        let principle_tags = router
+            .get_balancer_info(&tag)
+            .await
+            .map_err(v2err_to_status)?;
         let ov = self
             .overrides
             .get(&tag)
             .map(|v| OverrideInfo { target: v.clone() });
-        let principle_tags = self
-            .handle
-            .get_feature::<dyn OutboundManager>()
-            .map(|om| {
-                om.select(&[tag])
-                    .into_iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
 
         Ok(Response::new(GetBalancerInfoResponse {
             balancer: Some(BalancerMsg {
@@ -563,6 +603,14 @@ impl RoutingService for GrpcRoutingSvc {
         request: Request<OverrideBalancerTargetRequest>,
     ) -> Result<Response<OverrideBalancerTargetResponse>, Status> {
         let req = request.into_inner();
+        let router = self
+            .handle
+            .get_feature::<dyn Router>()
+            .ok_or_else(|| Status::unavailable("Router feature not available"))?;
+        router
+            .override_balancer_target(&req.balancer_tag, &req.target)
+            .await
+            .map_err(v2err_to_status)?;
         if req.target.is_empty() {
             self.overrides.remove(&req.balancer_tag);
         } else {
@@ -643,17 +691,17 @@ impl ObservatoryService for GrpcObservatorySvc {
     ) -> Result<Response<GetOutboundStatusResponse>, Status> {
         let tag = request.into_inner().tag;
         let items = if !tag.is_empty() {
-            if let Some(tagged) = self.handle.get_feature::<dyn TaggedObservatoryRegistry>() {
+            if let Some(obs) = self.handle.get_feature::<dyn Observatory>() {
+                obs.get_observation_for_tag(&tag)
+                    .await
+                    .map_err(v2err_to_status)?
+            } else if let Some(tagged) = self.handle.get_feature::<dyn TaggedObservatoryRegistry>() {
                 tagged
                     .get_tagged_observation(&tag)
                     .await
                     .map_err(v2err_to_status)?
             } else {
-                let obs = self
-                    .handle
-                    .get_feature::<dyn Observatory>()
-                    .ok_or_else(|| Status::unavailable("Observatory not registered"))?;
-                obs.get_observation().await.map_err(v2err_to_status)?
+                return Err(Status::unavailable("Observatory not registered"));
             }
         } else {
             let obs = self
@@ -891,7 +939,11 @@ impl Commander {
     }
 }
 
-impl CommanderSlot for Commander {}
+impl CommanderSlot for Commander {
+    fn enabled_services(&self) -> &[Any] {
+        &self.cfg.service
+    }
+}
 
 #[async_trait]
 impl Feature for Commander {
@@ -1063,7 +1115,15 @@ impl Feature for WebCommander {
         }))
         .await?;
 
-        let grpc_web_svc = tonic_web::enable(build_tonic_routes(&self.handle, None));
+        let allowed_services: Vec<Any> = self
+            .handle
+            .get_feature::<dyn CommanderSlot>()
+            .map(|cmd| cmd.enabled_services().to_vec())
+            .unwrap_or_default();
+        let grpc_web_svc = tonic_web::enable(build_tonic_routes(
+            &self.handle,
+            Some(allowed_services.as_slice()),
+        ));
         let assets = Arc::clone(&self.static_files);
         let api_prefix = self.api_prefix.clone();
 
@@ -1073,8 +1133,24 @@ impl Feature for WebCommander {
             let prefix = api_prefix.clone();
             async move {
                 let path = req.uri().path().to_owned();
-                if let Some(stripped) = path.strip_prefix(prefix.trim_end_matches('/')) {
-                    if stripped.starts_with('/') {
+                let is_grpc_content_type = req
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| {
+                        let lower = ct.trim().to_ascii_lowercase();
+                        lower.starts_with("application/grpc")
+                    });
+
+                let stripped_api_path = if prefix == "/" {
+                    Some(path.as_str())
+                } else {
+                    path.strip_prefix(prefix.trim_end_matches('/'))
+                        .filter(|rest| rest.starts_with('/'))
+                };
+
+                if is_grpc_content_type {
+                    if let Some(stripped) = stripped_api_path {
                         let new_pq = match req.uri().query() {
                             Some(q) => format!("{stripped}?{q}"),
                             None => stripped.to_owned(),
@@ -1144,19 +1220,43 @@ fn convert_simplified_commander(any: &Any) -> V2Result<Any> {
     let simp: CommanderSimplifiedConfig = unpack_any(any)?;
     let mut service = Vec::with_capacity(simp.name.len());
     for n in simp.name {
-        match n.trim().to_ascii_lowercase().as_str() {
-            "reflection" | "reflectionservice" => service.push(pack_any(&ReflectionConfig {})),
-            "proxyman" | "handlerservice" => service.push(pack_any(&ProxymanSvcConfig {})),
-            "stats" | "statsservice" => service.push(pack_any(&StatsSvcConfig {})),
-            "router" | "routingservice" => service.push(pack_any(&RouterSvcConfig {})),
-            "log" | "loggerservice" => service.push(pack_any(&LoggerSvcConfig {})),
-            "observatory" | "observatoryservice" => {
+        let cleaned = strip_type_url(n.trim().strip_prefix('#').unwrap_or(n.trim()));
+        match cleaned.to_ascii_lowercase().as_str() {
+            "reflection"
+            | "reflectionservice"
+            | "v2ray.core.app.commander.reflectionconfig" => {
+                service.push(pack_any(&ReflectionConfig {}))
+            }
+            "proxyman"
+            | "handlerservice"
+            | "v2ray.core.app.proxyman.command.config" => {
+                service.push(pack_any(&ProxymanSvcConfig {}))
+            }
+            "stats" | "statsservice" | "v2ray.core.app.stats.command.config" => {
+                service.push(pack_any(&StatsSvcConfig {}))
+            }
+            "router" | "routingservice" | "v2ray.core.app.router.command.config" => {
+                service.push(pack_any(&RouterSvcConfig {}))
+            }
+            "log" | "loggerservice" | "v2ray.core.app.log.command.config" => {
+                service.push(pack_any(&LoggerSvcConfig {}))
+            }
+            "observatory"
+            | "observatoryservice"
+            | "v2ray.core.app.observatory.command.config" => {
                 service.push(pack_any(&ObservatorySvcConfig {}))
             }
-            "instman" | "instancemanagementservice" => {
+            "instman"
+            | "instmanservice"
+            | "instancemanagementservice"
+            | "v2ray.core.app.instman.command.config" => {
                 service.push(pack_any(&InstmanSvcConfig {}))
             }
-            "subscription" | "subscriptionservice" => {
+            "subscription"
+            | "subscriptionservice"
+            | "subscriptionmanager"
+            | "subscriptionmanagerservice"
+            | "v2ray.core.app.subscription.subscriptionmanager.command.config" => {
                 service.push(pack_any(&SubscriptionSvcConfig {}))
             }
             other => {
@@ -1313,5 +1413,176 @@ mod tests {
         assert!(sys.num_goroutine >= 1);
 
         inst.close().await.unwrap();
+    }
+
+    #[test]
+    fn test_rev_p0_06_simplified_commander_short_names_and_full_names() {
+        let simp = CommanderSimplifiedConfig {
+            tag: "api".into(),
+            name: vec![
+                "subscriptionmanager".into(),
+                "instman".into(),
+                "proxyman".into(),
+                "router".into(),
+                "stats".into(),
+                "log".into(),
+                "observatory".into(),
+                "reflection".into(),
+                "#v2ray.core.app.stats.command.Config".into(),
+            ],
+        };
+        let converted = convert_simplified_commander(&pack_any(&simp)).unwrap();
+        let cfg: CommanderProtoConfig = unpack_any(&converted).unwrap();
+        assert_eq!(cfg.tag, "api");
+        assert_eq!(cfg.service.len(), 9);
+        assert_eq!(
+            strip_type_url(&cfg.service[0].type_url),
+            "v2ray.core.app.subscription.subscriptionmanager.command.Config"
+        );
+        assert_eq!(
+            strip_type_url(&cfg.service[1].type_url),
+            "v2ray.core.app.instman.command.Config"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rev_p1_01_grpc_routing_mutates_live_router_and_webcommander_gates_content_type() {
+        use std::io::Write as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use v2ray_core::PickedRoute;
+        use zip::write::SimpleFileOptions;
+
+        struct LiveMockRouter {
+            override_target: Mutex<Option<String>>,
+        }
+        #[async_trait]
+        impl Feature for LiveMockRouter {
+            fn name(&self) -> &'static str {
+                "live-mock-router"
+            }
+        }
+        #[async_trait]
+        impl Router for LiveMockRouter {
+            async fn pick_route(&self, _ctx: &mut RoutingContext) -> V2Result<PickedRoute> {
+                let tag = self
+                    .override_target
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "default-out".into());
+                Ok(PickedRoute {
+                    target_tag: Arc::from(tag.as_str()),
+                    balancing_tag: Some(Arc::from("bal1")),
+                    rule_tag: None,
+                    set_attributes: Vec::new(),
+                })
+            }
+            async fn get_balancer_info(&self, tag: &str) -> V2Result<Vec<String>> {
+                if tag != "bal1" {
+                    return Err(V2Error::NotFound(format!("balancer `{tag}` not found")));
+                }
+                Ok(vec![self
+                    .override_target
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "default-out".into())])
+            }
+            async fn override_balancer_target(&self, tag: &str, target: &str) -> V2Result<()> {
+                if tag != "bal1" {
+                    return Err(V2Error::NotFound(format!("balancer `{tag}` not found")));
+                }
+                *self.override_target.lock() = (!target.is_empty()).then(|| target.to_owned());
+                Ok(())
+            }
+        }
+
+        let reg = Arc::new(ComponentRegistry::new());
+        let inst = Instance::new(MasterConfig::default(), reg).await.unwrap();
+        let router = Arc::new(LiveMockRouter {
+            override_target: Mutex::new(None),
+        });
+        inst.handle()
+            .add_feature::<dyn Router>(Arc::clone(&router) as _, Arc::clone(&router) as _)
+            .unwrap();
+
+        let svc = GrpcRoutingSvc {
+            handle: inst.handle(),
+            overrides: Arc::new(DashMap::new()),
+        };
+        svc.override_balancer_target(Request::new(OverrideBalancerTargetRequest {
+            balancer_tag: "bal1".into(),
+            target: "proxy-jp".into(),
+        }))
+        .await
+        .unwrap();
+        // Verify the live Router itself was updated!
+        assert_eq!(router.get_balancer_info("bal1").await.unwrap(), vec!["proxy-jp"]);
+
+        let info = svc
+            .get_balancer_info(Request::new(GetBalancerInfoRequest {
+                tag: "bal1".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .balancer
+            .unwrap();
+        assert_eq!(info.r#override.unwrap().target, "proxy-jp");
+        assert_eq!(info.principle_target.unwrap().tag, vec!["proxy-jp"]);
+
+        // Test WebCommander with `api_mountpoint = "/"` serves static `index.html` on non-gRPC GET `/`
+        let om = Arc::new(SimpleOutboundMgr {
+            handlers: DashMap::new(),
+        });
+        inst.handle()
+            .add_feature::<dyn OutboundManager>(Arc::clone(&om) as _, Arc::clone(&om) as _)
+            .unwrap();
+
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            zw.start_file("index.html", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"<h1>WebCommander OK</h1>").unwrap();
+            zw.finish().unwrap();
+        }
+        let fs: Arc<dyn v2ray_core::FileSystemCapability> =
+            Arc::new(v2ray_core::SandboxedFileSystem::from_env_or_cwd());
+        let (_c, persist) = v2ray_core::DeferredStorageController::new();
+        let root_env = v2ray_core::RootEnv::new(
+            fs,
+            persist,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let app_env = root_env.app_environment("v2ray.core.app.commander.webcommander.Config");
+        let web = WebCommander::new(
+            WebCommanderProtoConfig {
+                tag: "web-api".into(),
+                web_root: zip_buf,
+                web_root_file: String::new(),
+                api_mountpoint: "/".into(),
+            },
+            &app_env,
+            inst.handle(),
+        )
+        .unwrap();
+        web.start().await.unwrap();
+
+        let web_handler = om.get_handler("web-api").unwrap();
+        let (client_link, server_link) = link_pair(PipeOptions::default());
+        tokio::spawn(async move {
+            let _ = web_handler
+                .dispatch(SessionContext::new(), server_link)
+                .await;
+        });
+        let mut s = LinkAsyncStream::new(client_link);
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("200 OK"), "got: {resp_str}");
+        assert!(resp_str.contains("<h1>WebCommander OK</h1>"), "got: {resp_str}");
+        web.close().await.unwrap();
     }
 }

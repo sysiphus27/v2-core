@@ -475,13 +475,15 @@ impl VmessBodyWriter {
                             continue;
                         }
                         let slice = b.as_slice();
-                        let capped = if slice.len() > max_payload {
-                            &slice[..max_payload]
-                        } else {
-                            slice
-                        };
+                        if slice.len() > max_payload {
+                            return Err(V2Error::protocol(format!(
+                                "VMess UDP datagram length {} exceeds maximum chunk payload {}",
+                                slice.len(),
+                                max_payload
+                            )));
+                        }
                         seal_one_authenticated_chunk(
-                            capped,
+                            slice,
                             cipher,
                             size_codec,
                             shake.as_mut(),

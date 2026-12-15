@@ -213,9 +213,11 @@ pub fn sniff_http(b: &[u8]) -> Result<SniffOutcome, SniffError> {
 
     let mut extra_attrs: Vec<(String, String)> = Vec::new();
     let mut extracted_host: Option<String> = None;
+    let mut headers_complete = false;
 
     match req.parse(b) {
         Ok(httparse::Status::Complete(_)) => {
+            headers_complete = true;
             let method = req.method.unwrap_or(canonical_method).to_ascii_uppercase();
             extra_attrs.push((":method".to_owned(), method));
             if let Some(path) = req.path {
@@ -267,6 +269,7 @@ pub fn sniff_http(b: &[u8]) -> Result<SniffOutcome, SniffError> {
             for &raw_line in &all_lines[..complete_count] {
                 let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
                 if line.is_empty() {
+                    headers_complete = true;
                     break;
                 }
                 let Some(colon) = line.iter().position(|&c| c == b':') else {
@@ -289,7 +292,11 @@ pub fn sniff_http(b: &[u8]) -> Result<SniffOutcome, SniffError> {
     }
 
     let Some(host) = extracted_host.filter(|h| !h.is_empty()) else {
-        return Err(SniffError::NoClue);
+        return Err(if headers_complete {
+            SniffError::NotMatched
+        } else {
+            SniffError::NoClue
+        });
     };
 
     let mut out = SniffOutcome::new("http1", Some(Arc::from(host.as_str())));
@@ -650,7 +657,7 @@ pub fn sniff_quic_sni(
     while !packet_buf.is_empty() {
         let hdr_byte = packet_buf[0];
         if (hdr_byte & 0xc0) != 0xc0 || packet_buf.len() < 7 {
-            if saw_valid_initial && packet_buf.iter().all(|&b| b == 0) {
+            if saw_valid_initial {
                 break;
             }
             return Err(SniffError::NotMatched);
@@ -692,11 +699,6 @@ pub fn sniff_quic_sni(
 
         let (dcid_range, hdr_len, pkt_len) = parse_long_header_bounds(packet_buf, is_initial)?;
 
-        // CRITICAL SECURITY FIX: Header Protection samples `packet_buf[hdr_len + 4 .. hdr_len + 20]`
-        // and AES-128-GCM tag is 16B. Any `pkt_len < 20` is an invalid short packet!
-        if pkt_len < 20 {
-            return Err(SniffError::NotMatched);
-        }
         let pkt_end = hdr_len
             .checked_add(pkt_len)
             .ok_or(SniffError::NotMatched)?;
@@ -707,6 +709,12 @@ pub fn sniff_quic_sni(
         if !is_initial {
             packet_buf = &mut packet_buf[pkt_end..];
             continue;
+        }
+
+        // CRITICAL SECURITY FIX: Header Protection samples `packet_buf[hdr_len + 4 .. hdr_len + 20]`
+        // and AES-128-GCM tag is 16B. Any Initial `pkt_len < 20` is an invalid short packet!
+        if pkt_len < 20 {
+            return Err(SniffError::NotMatched);
         }
 
         // 100% stack-resident Initial key derivation.

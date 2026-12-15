@@ -126,6 +126,10 @@ impl TransportPlugin for DomainSocketTransport {
         "domainsocket"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         _ctx: &SessionContext,

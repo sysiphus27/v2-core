@@ -20,9 +20,9 @@ use prost_types::Any;
 use sha2::{Digest, Sha224};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     ActivityTimer, Address, ConnectionMeta, Destination, InboundSessionInfo, IoBuffer, Link,
@@ -374,42 +374,53 @@ impl InboundProxy for TrojanInbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
-        let (mut s_read, s_write) = tokio::io::split(stream);
-        let shared_writer = Arc::new(AsyncMutex::new(s_write));
-        let sw_cb = Arc::clone(&shared_writer);
-        let timer_cb = timer.clone();
+        let half_closed = Arc::new(AtomicBool::new(false));
+        let (mut s_read, mut s_write) = tokio::io::split(stream);
 
-        let udp_relay = InboundUdpRelay::new(
-            ctx.clone(),
-            dispatcher,
-            effective_encoding,
-            move |src_dest, data| {
-                timer_cb.update();
-                if let Ok(frame) = encode_trojan_udp_frame(&src_dest, &data) {
-                    let sw = Arc::clone(&sw_cb);
-                    tokio::spawn(async move {
-                        let mut g = sw.lock().await;
-                        let _ = g.write_all(&frame).await;
-                        let _ = g.flush().await;
-                    });
-                }
-            },
-        );
+        let (udp_relay, mut resp_rx) =
+            InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, effective_encoding);
 
-        let loop_fut = async {
+        let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
+        let uplink = async {
             while let Some((pkt_dest, payload)) = read_trojan_udp_frame(&mut s_read).await? {
-                timer.update();
+                t1.update();
                 udp_relay.dispatch_packet(pkt_dest, &payload).await?;
             }
+            udp_relay.close_uplinks().await;
+            hc1.store(true, Ordering::Release);
+            t1.set_timeout(policy.timeouts.downlink_only);
+            Ok::<(), V2Error>(())
+        };
+
+        let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
+        let downlink = async {
+            while let Some((src_dest, data)) = resp_rx.recv().await {
+                t2.update();
+                if let Ok(frame) = encode_trojan_udp_frame(&src_dest, &data) {
+                    s_write.write_all(&frame).await?;
+                    s_write.flush().await?;
+                }
+            }
+            hc2.store(true, Ordering::Release);
+            t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let res = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
-            r = loop_fut => r,
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
+            r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
+        drop(udp_relay);
         res
     }
 }
@@ -488,9 +499,10 @@ impl OutboundProxy for TrojanOutbound {
         let policy = self.policy_for(user.level);
 
         // 1. Full-Cone `PacketAddr` UDP handling (`trojan/client.go:90-133`)
-        if let Some(mut pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
+        if let Some(pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
             let cancel = CancellationToken::new();
             let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+            let half_closed = Arc::new(AtomicBool::new(false));
             let (mut c_read, mut c_write) = tokio::io::split(conn);
             let pa_cmd = if self.packet_addr_cmd_7f {
                 CMD_PACKET_ADDR
@@ -501,29 +513,31 @@ impl OutboundProxy for TrojanOutbound {
 
             let t1 = timer.clone();
             let t2 = timer.clone();
-            let pa_for_down = PacketAddrLinkAdapter::try_from_link(&link, &target).unwrap();
+            let hc1 = Arc::clone(&half_closed);
+            let hc2 = Arc::clone(&half_closed);
+            let pa_for_down = pa.clone();
 
             let uplink = async {
-                let Some((first_sa, first_payload)) = pa.recv_packet().await? else {
-                    return Ok::<(), V2Error>(());
-                };
-                t1.update();
-                let first_dest = Destination::from_socket_addr(Network::Udp, first_sa);
-                let mut batch = encode_trojan_request_header(&key_56b, pa_cmd, &first_dest)?;
-                batch.extend_from_slice(&encode_trojan_udp_frame(&first_dest, &first_payload)?);
-                c_write.write_all(&batch).await?;
-                c_write.flush().await?;
-
-                while let Some((sa, payload)) = pa.recv_packet().await? {
+                if let Some((first_sa, first_payload)) = pa.recv_packet().await? {
                     t1.update();
-                    let d = Destination::from_socket_addr(Network::Udp, sa);
-                    let frame = encode_trojan_udp_frame(&d, &payload)?;
-                    c_write.write_all(&frame).await?;
+                    let first_dest = Destination::from_socket_addr(Network::Udp, first_sa);
+                    let mut batch = encode_trojan_request_header(&key_56b, pa_cmd, &first_dest)?;
+                    batch.extend_from_slice(&encode_trojan_udp_frame(&first_dest, &first_payload)?);
+                    c_write.write_all(&batch).await?;
+                    c_write.flush().await?;
+
+                    while let Some((sa, payload)) = pa.recv_packet().await? {
+                        t1.update();
+                        let d = Destination::from_socket_addr(Network::Udp, sa);
+                        let frame = encode_trojan_udp_frame(&d, &payload)?;
+                        c_write.write_all(&frame).await?;
+                        c_write.flush().await?;
+                    }
                     c_write.flush().await?;
                 }
-                let _ = c_write.shutdown().await;
+                hc1.store(true, Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
-                Ok(())
+                Ok::<(), V2Error>(())
             };
 
             let downlink = async {
@@ -534,19 +548,29 @@ impl OutboundProxy for TrojanOutbound {
                     }
                 }
                 link.writer.close();
+                hc2.store(true, Ordering::Release);
                 t2.set_timeout(policy.timeouts.uplink_only);
                 Ok::<(), V2Error>(())
             };
 
             let outcome = tokio::select! {
                 () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if half_closed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(V2Error::Timeout)
+                    }
+                }
                 r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
             };
             timer.cancel();
             if outcome.is_err() {
                 link.reader.interrupt();
                 link.writer.interrupt();
+            } else {
+                link.writer.close();
+                link.reader.interrupt();
             }
             return outcome;
         }
@@ -558,11 +582,13 @@ impl OutboundProxy for TrojanOutbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut c_read, mut c_write) = tokio::io::split(conn);
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
 
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
         let target_clone = target.clone();
         let uplink = async {
             if !is_udp {
@@ -605,12 +631,14 @@ impl OutboundProxy for TrojanOutbound {
                     c_write.flush().await?;
                 }
             }
-            let _ = c_write.shutdown().await;
+            c_write.flush().await?;
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let downlink = async {
             if !is_udp {
                 crate::common::copy_async_read_to_pipe(&mut c_read, &l_writer, &t2).await?;
@@ -625,13 +653,20 @@ impl OutboundProxy for TrojanOutbound {
                 }
             }
             l_writer.close();
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -640,6 +675,7 @@ impl OutboundProxy for TrojanOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }

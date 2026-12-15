@@ -1,4 +1,4 @@
-use crate::{headers, internet, sockopt, tcp, tls};
+use crate::{headers, internet, sockopt, tagged, tcp, tls};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit as _},
     Aes128Gcm, Aes256Gcm, Nonce,
@@ -303,22 +303,24 @@ const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
-struct PureRustHmacKey([u8; 64]);
+/// Pure-Rust CSPRNG-seeded HMAC-SHA256 stateless reset key for `quinn_proto::EndpointConfig`.
+pub struct PureRustHmacResetKey([u8; 64]);
 
-impl PureRustHmacKey {
-    fn random() -> Self {
+impl PureRustHmacResetKey {
+    pub fn random() -> Self {
         let mut key = [0u8; 64];
         rand::thread_rng().fill_bytes(&mut key);
         Self(key)
     }
 }
 
-impl HmacKey for PureRustHmacKey {
+impl HmacKey for PureRustHmacResetKey {
     fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("64B HMAC key");
         mac.update(data);
         let tag = mac.finalize().into_bytes();
-        signature_out.copy_from_slice(&tag[..signature_out.len()]);
+        let n = signature_out.len().min(tag.len());
+        signature_out[..n].copy_from_slice(&tag[..n]);
     }
 
     fn signature_len(&self) -> usize {
@@ -766,6 +768,42 @@ impl qcrypto::ServerConfig for PureQuicServerCrypto {
     }
 }
 
+/// Build a 100% pure-Rust `quinn_proto::ClientConfig` backed by `tls::pure_rust_crypto_provider()`
+/// (RFC 9001 AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305 with panic-free `decrypt_in_place_detached`).
+/// Shared by `v2ray-transport::quic`, `v2ray-proxy::hysteria2`, and `v2ray-app-dns` DoQ (`DEV-12`).
+pub fn build_pure_rust_quinn_client_config(
+    tls_config: Arc<rustls::ClientConfig>,
+) -> V2Result<quinn_proto::ClientConfig> {
+    let initial_suite = find_initial_quic_suite(tls_config.crypto_provider())?;
+    let crypto = Arc::new(PureQuicClientCrypto {
+        inner: tls_config,
+        initial: initial_suite,
+    });
+    Ok(QuinnClientConfig::new(crypto))
+}
+
+/// Build a 100% pure-Rust `quinn_proto::ServerConfig` backed by `tls::pure_rust_crypto_provider()`
+/// and a CSPRNG-seeded HKDF/AES-256-GCM handshake token key (`DEV-12`).
+pub fn build_pure_rust_quinn_server_config(
+    tls_config: Arc<rustls::ServerConfig>,
+) -> V2Result<quinn_proto::ServerConfig> {
+    let initial_suite = find_initial_quic_suite(tls_config.crypto_provider())?;
+    let srv_crypto = Arc::new(PureQuicServerCrypto {
+        inner: tls_config,
+        initial: initial_suite,
+    });
+    Ok(QuinnServerConfig::new(
+        srv_crypto,
+        Arc::new(PureRustHandshakeTokenKey::random()),
+    ))
+}
+
+/// Build a 100% pure-Rust `quinn_proto::EndpointConfig` with a CSPRNG random 64-byte HMAC-SHA256
+/// stateless reset key (`DEV-12`, `REV-P0-17`).
+pub fn build_pure_rust_quinn_endpoint_config() -> quinn_proto::EndpointConfig {
+    QuinnEndpointConfig::new(Arc::new(PureRustHmacResetKey::random()))
+}
+
 // ============================================================================
 // 3. `QuicBiStream`, Pooled QUIC Connections, and `QuicTransport`
 // ============================================================================
@@ -809,8 +847,23 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QuicPoolKey {
+    target: SocketAddr,
+    config_hash: [u8; 32],
+    sock_mark: u32,
+    proxy_tag: Option<String>,
+}
+
+struct PooledQuicConn {
+    endpoint: Endpoint,
+    conn: quinn::Connection,
+    local_addr: Option<SocketAddr>,
+    sni: String,
+}
+
 struct QuicClientPool {
-    conns: DashMap<SocketAddr, (Endpoint, quinn::Connection)>,
+    conns: DashMap<QuicPoolKey, Arc<PooledQuicConn>>,
     dial_lock: tokio::sync::Mutex<()>,
 }
 
@@ -831,8 +884,8 @@ impl TransientLifecycle for QuicClientPool {
 
     async fn close_transient(&self) -> V2Result<()> {
         for entry in self.conns.iter() {
-            entry.value().1.close(0u32.into(), b"closing");
-            entry.value().0.close(0u32.into(), b"closing");
+            entry.value().conn.close(0u32.into(), b"closing");
+            entry.value().endpoint.close(0u32.into(), b"closing");
         }
         self.conns.clear();
         Ok(())
@@ -846,18 +899,43 @@ fn extract_quic_config(stream_config: Option<&StreamConfig>) -> V2Result<QuicCon
     )
 }
 
-fn extract_quic_tls_config(stream_config: Option<&StreamConfig>, is_client: bool) -> V2Result<TlsConfig> {
+fn extract_quic_tls_config(
+    stream_config: Option<&StreamConfig>,
+    is_client: bool,
+) -> V2Result<TlsConfig> {
     if let Some(sc) = stream_config {
+        let sec_type = v2ray_proto::strip_type_url(&sc.security_type);
+        if !sec_type.is_empty()
+            && !sec_type.eq_ignore_ascii_case("none")
+            && !sec_type.eq_ignore_ascii_case("tls")
+            && sec_type != <TlsConfig as prost::Name>::full_name()
+        {
+            return Err(V2Error::Unsupported(format!(
+                "QUIC transport does not support security_type `{sec_type}`; only `tls` or `none` is permitted"
+            )));
+        }
         if let Some(first_sec) = sc.security_settings.first() {
-            if let Ok(cfg) = unpack_any::<TlsConfig>(first_sec) {
-                return Ok(cfg);
+            let any_type = v2ray_proto::strip_type_url(&first_sec.type_url);
+            if !any_type.is_empty()
+                && !any_type.eq_ignore_ascii_case("tls")
+                && any_type != <TlsConfig as prost::Name>::full_name()
+            {
+                return Err(V2Error::Unsupported(format!(
+                    "QUIC transport does not support security_settings `{any_type}`; only `tls.Config` is permitted"
+                )));
             }
+            return Ok(unpack_any::<TlsConfig>(first_sec)?);
+        }
+        if sec_type.eq_ignore_ascii_case("tls")
+            || sec_type == <TlsConfig as prost::Name>::full_name()
+        {
+            return Ok(TlsConfig::default());
         }
     }
     let mut fallback = TlsConfig::default();
     if is_client {
-        // Match Go `quic/dialer.go:167-170`: when TLS is omitted on QUIC outbound, default allow_insecure
-        // against the server's auto-generated `quic.internal.v2fly.org` self-signed cert.
+        // Match Go `quic/dialer.go:203-208`: only when TLS is omitted on QUIC outbound, default
+        // `allow_insecure` against the server's auto-generated `quic.internal.v2fly.org` cert.
         fallback.allow_insecure = true;
     }
     Ok(fallback)
@@ -878,6 +956,10 @@ impl TransportPlugin for QuicTransport {
         "quic"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -895,44 +977,58 @@ impl TransportPlugin for QuicTransport {
             v2ray_proto::v2ray::core::transport::internet::tls::config::TlsVersion::Tls13 as i32;
 
         let udp_dest = Destination::new(Network::Udp, dest.address.clone(), dest.port);
-        let addrs = sockopt::resolve_destination_addrs(&udp_dest, instance).await?;
+        let addrs = sockopt::resolve_destination_addrs_with_ctx(ctx, &udp_dest, instance).await?;
         let target = *addrs
             .first()
             .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{udp_dest}`")))?;
+
+        let pool_key = QuicPoolKey {
+            target,
+            config_hash: internet::stream_config_pool_hash(stream_config),
+            sock_mark: ctx.sockopt.mark,
+            proxy_tag: tagged::get_transport_layer_proxy_tag(ctx).map(ToOwned::to_owned),
+        };
 
         let pool = env
             .transient_storage()
             .get_or_insert_lifecycle("quic-client-pool", || Arc::new(QuicClientPool::new()));
 
-        if let Some(existing) = pool.conns.get(&target) {
-            let conn = existing.value().1.clone();
+        // Fast path: reuse existing healthy pooled connection
+        if let Some(existing) = pool.conns.get(&pool_key) {
+            let entry = Arc::clone(existing.value());
             drop(existing);
-            if conn.close_reason().is_none() {
-                if let Ok((send, recv)) = conn.open_bi().await {
+            if entry.conn.close_reason().is_none() {
+                if let Ok((send, recv)) = entry.conn.open_bi().await {
                     let meta = ConnectionMeta {
+                        local_addr: entry.local_addr,
                         remote_addr: Some(target),
+                        sni: Some(Arc::from(entry.sni.as_str())),
                         ..Default::default()
                     };
                     return Ok((Box::new(QuicBiStream::new(send, recv)), meta));
                 }
             }
-            pool.conns.remove(&target);
+            pool.conns
+                .remove_if(&pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
 
         let _guard = pool.dial_lock.lock().await;
-        if let Some(existing) = pool.conns.get(&target) {
-            let conn = existing.value().1.clone();
+        if let Some(existing) = pool.conns.get(&pool_key) {
+            let entry = Arc::clone(existing.value());
             drop(existing);
-            if conn.close_reason().is_none() {
-                if let Ok((send, recv)) = conn.open_bi().await {
+            if entry.conn.close_reason().is_none() {
+                if let Ok((send, recv)) = entry.conn.open_bi().await {
                     let meta = ConnectionMeta {
+                        local_addr: entry.local_addr,
                         remote_addr: Some(target),
+                        sni: Some(Arc::from(entry.sni.as_str())),
                         ..Default::default()
                     };
                     return Ok((Box::new(QuicBiStream::new(send, recv)), meta));
                 }
             }
-            pool.conns.remove(&target);
+            pool.conns
+                .remove_if(&pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
 
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
@@ -955,16 +1051,10 @@ impl TransportPlugin for QuicTransport {
         });
 
         let rustls_client = Arc::new(tls::build_rustls_client_config(&tls_cfg, None)?);
-        let initial_suite = find_initial_quic_suite(rustls_client.crypto_provider())?;
-        let crypto = Arc::new(PureQuicClientCrypto {
-            inner: rustls_client,
-            initial: initial_suite,
-        });
-
-        let mut quinn_client_cfg = QuinnClientConfig::new(crypto);
+        let mut quinn_client_cfg = build_pure_rust_quinn_client_config(rustls_client)?;
         quinn_client_cfg.transport_config(build_quinn_transport_config());
 
-        let ep_cfg = QuinnEndpointConfig::new(Arc::new(PureRustHmacKey::random()));
+        let ep_cfg = build_pure_rust_quinn_endpoint_config();
         let mut endpoint = Endpoint::new_with_abstract_socket(ep_cfg, None, quinn_sock, rt)?;
         endpoint.set_default_client_config(quinn_client_cfg);
 
@@ -983,7 +1073,26 @@ impl TransportPlugin for QuicTransport {
             .await
             .map_err(|e| V2Error::protocol(format!("QUIC open_bi failed: {e}")))?;
 
-        pool.conns.insert(target, (endpoint, conn));
+        let entry = Arc::new(PooledQuicConn {
+            endpoint,
+            conn: conn.clone(),
+            local_addr,
+            sni: sni.clone(),
+        });
+        pool.conns.insert(pool_key.clone(), Arc::clone(&entry));
+
+        // Watch connection close to evict exact `Arc::ptr_eq` entry cleanly
+        let pool_weak = Arc::downgrade(&pool);
+        let entry_weak = Arc::downgrade(&entry);
+        tokio::spawn(async move {
+            let _ = conn.closed().await;
+            if let Some(p) = pool_weak.upgrade() {
+                p.conns.remove_if(&pool_key, |_, cur| {
+                    std::sync::Weak::ptr_eq(&Arc::downgrade(cur), &entry_weak)
+                });
+            }
+        });
+
         let meta = ConnectionMeta {
             local_addr,
             remote_addr: Some(target),
@@ -1014,14 +1123,7 @@ impl TransportPlugin for QuicTransport {
             &tls_cfg,
             Some(QUIC_INTERNAL_DOMAIN),
         )?);
-        let initial_suite = find_initial_quic_suite(rustls_srv.crypto_provider())?;
-        let srv_crypto = Arc::new(PureQuicServerCrypto {
-            inner: rustls_srv,
-            initial: initial_suite,
-        });
-
-        let mut quinn_srv_cfg =
-            QuinnServerConfig::new(srv_crypto, Arc::new(PureRustHandshakeTokenKey::random()));
+        let mut quinn_srv_cfg = build_pure_rust_quinn_server_config(rustls_srv)?;
         quinn_srv_cfg.transport_config(build_quinn_transport_config());
 
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
@@ -1038,7 +1140,7 @@ impl TransportPlugin for QuicTransport {
             obfuscator,
         });
 
-        let ep_cfg = QuinnEndpointConfig::new(Arc::new(PureRustHmacKey::random()));
+        let ep_cfg = build_pure_rust_quinn_endpoint_config();
         let endpoint =
             Endpoint::new_with_abstract_socket(ep_cfg, Some(quinn_srv_cfg), quinn_sock, rt)?;
 
@@ -1201,5 +1303,208 @@ mod tests {
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"pure-rust-quic!!");
         listener.close().await.unwrap();
+    }
+
+    #[test]
+    fn test_quic_reset_key_is_csprng_and_rejects_unknown_security_settings() {
+        let k1 = PureRustHmacResetKey::random();
+        let k2 = PureRustHmacResetKey::random();
+        assert_ne!(k1.0, [0u8; 64]);
+        assert_ne!(k1.0, k2.0);
+
+        let mut sig = [0u8; 32];
+        k1.sign(b"cid-bytes", &mut sig);
+        assert!(k1.verify(b"cid-bytes", &sig).is_ok());
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        assert!(k1.verify(b"cid-bytes", &bad_sig).is_err());
+
+        // Unknown security_type / security_settings MUST be rejected instead of falling back to allow_insecure!
+        let bad_type_sc = StreamConfig {
+            protocol_name: "quic".into(),
+            security_type: "utls".into(),
+            ..Default::default()
+        };
+        assert!(extract_quic_tls_config(Some(&bad_type_sc), true).is_err());
+
+        let bad_any_sc = StreamConfig {
+            protocol_name: "quic".into(),
+            security_settings: vec![prost_types::Any {
+                type_url: "v2ray.core.transport.internet.tls.utls.Config".into(),
+                value: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(extract_quic_tls_config(Some(&bad_any_sc), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_exported_pure_rust_quinn_helpers_loopback_all_cipher_suites() {
+        use quinn_proto::crypto::ServerConfig as _;
+        use rustls::CipherSuite;
+
+        // Test RFC 9001 Retry Integrity Tag roundtrip + constant-time tamper rejection
+        let base_srv_tls = Arc::new(
+            tls::build_rustls_server_config(&TlsConfig::default(), Some("retry.test")).unwrap(),
+        );
+        let initial_suite = find_initial_quic_suite(base_srv_tls.crypto_provider()).unwrap();
+        let srv_crypto = PureQuicServerCrypto {
+            inner: base_srv_tls,
+            initial: initial_suite,
+        };
+        let odcid = ConnectionId::new(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+        let retry_hdr = [0xffu8, 0x00, 0x00, 0x00, 0x01];
+        let retry_body = b"retry-token-data";
+        let mut pseudo_pkt = Vec::new();
+        pseudo_pkt.extend_from_slice(&retry_hdr);
+        pseudo_pkt.extend_from_slice(retry_body);
+        let tag = srv_crypto.retry_tag(0x0000_0001, &odcid, &pseudo_pkt);
+
+        let cli_tls = Arc::new(
+            tls::build_rustls_client_config(
+                &TlsConfig {
+                    allow_insecure: true,
+                    disable_system_root: true,
+                    next_protocol: vec!["h3".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let quic_conn = rustls::quic::ClientConnection::new(
+            cli_tls,
+            rustls::quic::Version::V1,
+            tls::make_server_name(Some("retry.test")).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let cli_sess = PureRustQuicSession {
+            version: rustls::quic::Version::V1,
+            got_handshake_data: false,
+            next_secrets: None,
+            inner: RustlsQuicConn::Client(quic_conn),
+            suite: initial_suite,
+        };
+        let mut payload_with_tag = retry_body.to_vec();
+        payload_with_tag.extend_from_slice(&tag);
+        assert!(quinn_proto::crypto::Session::is_valid_retry(
+            &cli_sess,
+            &odcid,
+            &retry_hdr,
+            &payload_with_tag
+        ));
+        let mut tampered_payload = payload_with_tag.clone();
+        tampered_payload[0] ^= 0x80;
+        assert!(!quinn_proto::crypto::Session::is_valid_retry(
+            &cli_sess,
+            &odcid,
+            &retry_hdr,
+            &tampered_payload
+        ));
+
+        // Real loopback Quinn handshake + bidirectional encrypted transfer across ALL 3 TLS 1.3 suites
+        // (AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305 — zero panics!)
+        let base_provider = tls::pure_rust_crypto_provider();
+        for target_suite in [
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            let mut single_provider = (*base_provider).clone();
+            // Always keep AES-128-GCM initial suite alongside the target suite, with target_suite FIRST
+            // so TLS 1.3 handshake strictly negotiates `target_suite`!
+            let mut filtered = Vec::new();
+            if let Some(cs) = base_provider
+                .cipher_suites
+                .iter()
+                .find(|cs| cs.suite() == target_suite)
+            {
+                filtered.push(*cs);
+            }
+            if target_suite != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+                if let Some(cs) = base_provider
+                    .cipher_suites
+                    .iter()
+                    .find(|cs| cs.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)
+                {
+                    filtered.push(*cs);
+                }
+            }
+            single_provider.cipher_suites = filtered;
+            let custom_provider = Arc::new(single_provider);
+
+            let mut srv_tls_cfg = tls::build_rustls_server_config(
+                &TlsConfig {
+                    next_protocol: vec!["h3".into()],
+                    min_version: v2ray_proto::v2ray::core::transport::internet::tls::config::TlsVersion::Tls13 as i32,
+                    ..Default::default()
+                },
+                Some("pure-rust-quic.test"),
+            )
+            .unwrap();
+            srv_tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+            let quinn_srv_cfg = build_pure_rust_quinn_server_config(Arc::new(srv_tls_cfg)).unwrap();
+
+            let cli_tls_cfg = tls::build_rustls_client_config(
+                &TlsConfig {
+                    allow_insecure: true,
+                    disable_system_root: true,
+                    next_protocol: vec!["h3".into()],
+                    min_version: v2ray_proto::v2ray::core::transport::internet::tls::config::TlsVersion::Tls13 as i32,
+                    ..Default::default()
+                },
+                Some(custom_provider),
+            )
+            .unwrap();
+            let quinn_cli_cfg = build_pure_rust_quinn_client_config(Arc::new(cli_tls_cfg)).unwrap();
+
+            let rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
+            let srv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let srv_addr = srv_sock.local_addr().unwrap();
+            let srv_ep = Endpoint::new(
+                build_pure_rust_quinn_endpoint_config(),
+                Some(quinn_srv_cfg),
+                srv_sock,
+                Arc::clone(&rt),
+            )
+            .unwrap();
+
+            let cli_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut cli_ep = Endpoint::new(
+                build_pure_rust_quinn_endpoint_config(),
+                None,
+                cli_sock,
+                rt,
+            )
+            .unwrap();
+            cli_ep.set_default_client_config(quinn_cli_cfg);
+
+            let srv_task = tokio::spawn(async move {
+                let incoming = srv_ep.accept().await.expect("incoming QUIC conn");
+                let conn = incoming.await.expect("server QUIC handshake");
+                let (mut s_send, mut s_recv) = conn.accept_bi().await.expect("accept_bi");
+                let data = s_recv.read_to_end(65536).await.expect("server read");
+                s_send.write_all(&data).await.expect("server write");
+                s_send.finish().expect("server finish");
+                conn.closed().await;
+            });
+
+            let cli_conn = cli_ep
+                .connect(srv_addr, "pure-rust-quic.test")
+                .unwrap()
+                .await
+                .expect("client QUIC handshake");
+            let (mut c_send, mut c_recv) = cli_conn.open_bi().await.expect("open_bi");
+            let payload: Vec<u8> = (0..4096).map(|i| ((i * 31 + 17) % 256) as u8).collect();
+            c_send.write_all(&payload).await.unwrap();
+            c_send.finish().unwrap();
+            let echoed = c_recv.read_to_end(65536).await.unwrap();
+            assert_eq!(echoed, payload, "mismatch on cipher suite {target_suite:?}");
+
+            cli_conn.close(0u32.into(), b"done");
+            cli_ep.close(0u32.into(), b"done");
+            srv_task.await.unwrap();
+        }
     }
 }

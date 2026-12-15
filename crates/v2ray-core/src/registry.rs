@@ -220,14 +220,38 @@ impl ComponentRegistry {
     ) -> V2Result<MasterConfig> {
         let fmt_lower = format.to_ascii_lowercase();
         if fmt_lower == "auto" {
+            let trimmed = bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &bytes[i..])
+                .unwrap_or(&[]);
+            let looks_like_json = trimmed.starts_with(b"{")
+                || trimmed.starts_with(b"//")
+                || trimmed.starts_with(b"/*");
+            let mut primary_err = None;
             let mut last_err = None;
             for loader in &self.format_loaders {
+                if looks_like_json && loader.name.eq_ignore_ascii_case("protobuf") {
+                    continue;
+                }
                 match (loader.load)(bytes, fs, restricted, self) {
                     Ok(cfg) => return Ok(cfg),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => {
+                        if looks_like_json
+                            && primary_err.is_none()
+                            && (loader.name.eq_ignore_ascii_case("json")
+                                || loader.name.eq_ignore_ascii_case("jsonv5"))
+                        {
+                            primary_err = Some(e);
+                        } else {
+                            last_err = Some(e);
+                        }
+                    }
                 }
             }
-            return Err(last_err.unwrap_or_else(|| V2Error::config("no config format loaders registered")));
+            return Err(primary_err
+                .or(last_err)
+                .unwrap_or_else(|| V2Error::config("no config format loaders registered")));
         }
 
         for loader in &self.format_loaders {

@@ -34,11 +34,23 @@ impl Default for ClientStrategy {
     }
 }
 
-async fn send_end_frame(trunk_writer: &PipeWriter, session_id: u16, has_error: bool) {
+async fn write_trunk_frames(
+    trunk_writer: &tokio::sync::Mutex<PipeWriter>,
+    frames: MultiBuffer,
+) -> V2Result<()> {
+    let w = trunk_writer.lock().await;
+    w.write_multi_buffer(frames).await
+}
+
+async fn send_end_frame(
+    trunk_writer: &tokio::sync::Mutex<PipeWriter>,
+    session_id: u16,
+    has_error: bool,
+) {
     if let Ok(buf) = FrameMetadata::end(session_id, has_error).encode_to_iobuf() {
         let mut mb = MultiBuffer::new();
         mb.push(buf);
-        let _ = trunk_writer.write_multi_buffer(mb).await;
+        let _ = write_trunk_frames(trunk_writer, mb).await;
     }
 }
 
@@ -47,6 +59,7 @@ async fn send_end_frame(trunk_writer: &PipeWriter, session_id: u16, has_error: b
 pub struct MuxClientWorker {
     sessions: Arc<SessionManager>,
     trunk_writer: PipeWriter,
+    trunk_writer_lock: Arc<tokio::sync::Mutex<PipeWriter>>,
     trunk_reader: PipeReader,
     strategy: ClientStrategy,
     done_flag: AtomicBool,
@@ -68,6 +81,7 @@ impl MuxClientWorker {
         let worker = Arc::new(Self {
             sessions: Arc::clone(&sessions),
             trunk_writer: trunk_link.writer.clone(),
+            trunk_writer_lock: Arc::new(tokio::sync::Mutex::new(trunk_link.writer.clone())),
             trunk_reader: trunk_link.reader.clone(),
             strategy,
             done_flag: AtomicBool::new(false),
@@ -173,7 +187,7 @@ impl MuxClientWorker {
             return false;
         };
 
-        let trunk_writer = self.trunk_writer.clone();
+        let trunk_writer = Arc::clone(&self.trunk_writer_lock);
         let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             Self::pump_uplink(ctx, sub, target, global_id, trunk_writer, sessions).await;
@@ -186,7 +200,7 @@ impl MuxClientWorker {
         sub: MuxSubSession,
         target: Destination,
         global_id: Option<[u8; 8]>,
-        trunk_writer: PipeWriter,
+        trunk_writer: Arc<tokio::sync::Mutex<PipeWriter>>,
         sessions: Arc<SessionManager>,
     ) {
         let network = target.network;
@@ -227,7 +241,7 @@ impl MuxClientWorker {
                 first_mb,
             ) {
                 Ok(frames) => {
-                    if trunk_writer.write_multi_buffer(frames).await.is_err() {
+                    if write_trunk_frames(&trunk_writer, frames).await.is_err() {
                         has_error = true;
                     }
                 }
@@ -258,7 +272,7 @@ impl MuxClientWorker {
                         mb,
                     ) {
                         Ok(frames) => {
-                            if trunk_writer.write_multi_buffer(frames).await.is_err() {
+                            if write_trunk_frames(&trunk_writer, frames).await.is_err() {
                                 has_error = true;
                                 break;
                             }
@@ -308,7 +322,7 @@ impl MuxClientWorker {
                     let Some(sub) = self.sessions.get(meta.session_id) else {
                         // Drain payload first, then notify peer to end unknown session (`client.go:336-343`).
                         discard_frame_payload(reader).await?;
-                        send_end_frame(&self.trunk_writer, meta.session_id, false).await;
+                        send_end_frame(&self.trunk_writer_lock, meta.session_id, false).await;
                         continue;
                     };
                     let is_udp = sub.network == crate::net::Network::Udp;
@@ -316,7 +330,7 @@ impl MuxClientWorker {
                         read_frame_payload(reader, is_udp, sub.target.as_ref()).await?;
                     if sub.output.write_multi_buffer(payload).await.is_err() {
                         self.sessions.close_session(meta.session_id, true);
-                        send_end_frame(&self.trunk_writer, meta.session_id, false).await;
+                        send_end_frame(&self.trunk_writer_lock, meta.session_id, false).await;
                     }
                 }
                 SessionStatus::End => {

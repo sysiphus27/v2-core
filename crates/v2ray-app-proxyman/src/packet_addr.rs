@@ -1,12 +1,21 @@
+//! Thin `v2ray_core` stream & packet adapters for `StatsManager` counters and
+//! `v2ray_common::packetaddr` Full-Cone UDP encapsulation.
+//!
+//! All PacketAddr wire encoding/decoding (`sp.packet-addr.v2fly.arpa` / `st.packet-addr.v2fly.arpa`)
+//! is delegated 100% to `v2ray_common::packetaddr`.
+
+pub use v2ray_common::packetaddr::*;
+
+use async_trait::async_trait;
 use futures::FutureExt;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use v2ray_common::{Address, Destination, Network, V2Error, V2Result};
+use v2ray_common::{Destination, Network, V2Error, V2Result};
 use v2ray_core::{AtomicStatsCounter, BoxedPacketConn, BoxedTransportStream, PacketConn};
 
 /// Bidirectional `AsyncRead + AsyncWrite` wrapper that atomically increments V2Ray traffic counters.
@@ -82,81 +91,55 @@ impl AsyncWrite for StatCounterStream {
     }
 }
 
-// ============================================================================
-// PacketAddr Wire Codec (`0x01` = IPv4, `0x02` = IPv6, Address BEFORE Port BE)
-// ============================================================================
-
-const PACKET_ADDR_IPV4: u8 = 0x01;
-const PACKET_ADDR_IPV6: u8 = 0x02;
-
-/// Encode `[family(1B) | ip(4/16B) | port(2B BE) | payload]`, optionally prefixed by `[len(2B BE)]` if `is_stream`.
-pub fn encode_packet_addr_frame(
-    addr: SocketAddr,
-    payload: &[u8],
-    is_stream: bool,
-) -> V2Result<Vec<u8>> {
-    let hdr_len = match addr {
-        SocketAddr::V4(_) => 1 + 4 + 2,
-        SocketAddr::V6(_) => 1 + 16 + 2,
-    };
-    let segment_len = hdr_len + payload.len();
-    if is_stream && segment_len > usize::from(u16::MAX) {
-        return Err(V2Error::protocol("packetaddr segment exceeds 65535 bytes"));
-    }
-    let prefix = if is_stream { 2 } else { 0 };
-    let mut out = Vec::with_capacity(prefix + segment_len);
-    if is_stream {
-        out.extend_from_slice(&(segment_len as u16).to_be_bytes());
-    }
-    match addr {
-        SocketAddr::V4(v4) => {
-            out.push(PACKET_ADDR_IPV4);
-            out.extend_from_slice(&v4.ip().octets());
-            out.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        SocketAddr::V6(v6) => {
-            out.push(PACKET_ADDR_IPV6);
-            out.extend_from_slice(&v6.ip().octets());
-            out.extend_from_slice(&v6.port().to_be_bytes());
-        }
-    }
-    out.extend_from_slice(payload);
-    Ok(out)
+/// `PacketConn` wrapper that atomically increments V2Ray traffic counters on outbound UDP sockets
+/// (`REV-P1-07`: `read_counter` = downlink on `recv_from`, `write_counter` = uplink on `send_to`).
+pub struct StatCounterPacketConn {
+    inner: BoxedPacketConn,
+    read_counter: Option<Arc<AtomicStatsCounter>>,
+    write_counter: Option<Arc<AtomicStatsCounter>>,
 }
 
-/// Decode `[family(1B) | ip(4/16B) | port(2B BE) | payload]` into `(Destination, payload_slice)`.
-pub fn decode_packet_addr_datagram(raw: &[u8]) -> V2Result<(Destination, &[u8])> {
-    let Some(&family) = raw.first() else {
-        return Err(V2Error::protocol("empty packetaddr datagram"));
-    };
-    match family {
-        PACKET_ADDR_IPV4 => {
-            if raw.len() < 7 {
-                return Err(V2Error::protocol("truncated IPv4 packetaddr header"));
-            }
-            let ip = Ipv4Addr::new(raw[1], raw[2], raw[3], raw[4]);
-            let port = u16::from_be_bytes([raw[5], raw[6]]);
-            Ok((
-                Destination::udp(Address::Ip(IpAddr::V4(ip)), port),
-                &raw[7..],
-            ))
+impl StatCounterPacketConn {
+    pub fn wrap(
+        inner: BoxedPacketConn,
+        read_counter: Option<Arc<AtomicStatsCounter>>,
+        write_counter: Option<Arc<AtomicStatsCounter>>,
+    ) -> BoxedPacketConn {
+        if read_counter.is_none() && write_counter.is_none() {
+            return inner;
         }
-        PACKET_ADDR_IPV6 => {
-            if raw.len() < 19 {
-                return Err(V2Error::protocol("truncated IPv6 packetaddr header"));
+        Box::new(Self {
+            inner,
+            read_counter,
+            write_counter,
+        })
+    }
+}
+
+#[async_trait]
+impl PacketConn for StatCounterPacketConn {
+    async fn send_to(&self, payload: &[u8], dest: &Destination) -> V2Result<usize> {
+        let n = self.inner.send_to(payload, dest).await?;
+        if n > 0 {
+            if let Some(c) = &self.write_counter {
+                c.add(n as i64);
             }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&raw[1..17]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([raw[17], raw[18]]);
-            Ok((
-                Destination::udp(Address::Ip(IpAddr::V6(ip)), port),
-                &raw[19..],
-            ))
         }
-        other => Err(V2Error::protocol(format!(
-            "invalid packetaddr address family byte: 0x{other:02x}"
-        ))),
+        Ok(n)
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> V2Result<(usize, Destination)> {
+        let (n, src) = self.inner.recv_from(buf).await?;
+        if n > 0 {
+            if let Some(c) = &self.read_counter {
+                c.add(n as i64);
+            }
+        }
+        Ok((n, src))
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr()
     }
 }
 
@@ -171,7 +154,7 @@ impl TokioUdpPacketConn {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl PacketConn for TokioUdpPacketConn {
     async fn send_to(&self, payload: &[u8], dest: &Destination) -> V2Result<usize> {
         let sa = dest
@@ -187,6 +170,19 @@ impl PacketConn for TokioUdpPacketConn {
 
     fn local_addr(&self) -> Option<SocketAddr> {
         self.sock.local_addr().ok()
+    }
+}
+
+/// Thin helper delegating PacketAddr frame encoding to `v2ray_common::packetaddr`.
+pub fn encode_packet_addr_frame(
+    addr: SocketAddr,
+    payload: &[u8],
+    is_stream: bool,
+) -> V2Result<Vec<u8>> {
+    if is_stream {
+        encode_stream_packet_addr_frame(addr, payload)
+    } else {
+        Ok(encode_packet_addr_datagram(addr, payload))
     }
 }
 
@@ -334,7 +330,7 @@ impl AsyncWrite for PacketAddrStreamWrapper {
                     break;
                 }
                 let segment = &self.write_buf[offset + 2..offset + 2 + seg_len];
-                match decode_packet_addr_datagram(segment) {
+                match decode_packet_addr_destination(segment) {
                     Ok((dst, payload)) => to_send.push((dst, payload.to_vec())),
                     Err(e) => {
                         self.write_buf.clear();
@@ -350,7 +346,7 @@ impl AsyncWrite for PacketAddrStreamWrapper {
                 self.write_buf.drain(..offset);
             }
         } else {
-            match decode_packet_addr_datagram(buf) {
+            match decode_packet_addr_destination(buf) {
                 Ok((dst, payload)) => to_send.push((dst, payload.to_vec())),
                 Err(e) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -412,8 +408,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn packet_addr_stream_and_datagram_roundtrip_plus_stat_counter() {
-        // Bind a real local UDP echo server.
+    async fn packet_addr_stream_and_stat_counter_packet_conn_roundtrip() {
         let echo_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_srv.local_addr().unwrap();
         tokio::spawn(async move {
@@ -423,8 +418,25 @@ mod tests {
             }
         });
 
-        // Wrap a client UDP socket in `PacketAddrStreamWrapper` (`is_stream = true`, i.e., `st.packet-addr.v2fly.arpa`)
-        // AND `StatCounterStream`!
+        // 1. Test `StatCounterPacketConn` metering on direct `PacketConn` (`REV-P1-07`)
+        let raw_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_down = Arc::new(AtomicStatsCounter::new(0));
+        let udp_up = Arc::new(AtomicStatsCounter::new(0));
+        let counted_pc = StatCounterPacketConn::wrap(
+            Box::new(TokioUdpPacketConn::new(raw_udp)),
+            Some(Arc::clone(&udp_down)),
+            Some(Arc::clone(&udp_up)),
+        );
+        let dst = Destination::from_socket_addr(Network::Udp, echo_addr);
+        counted_pc.send_to(b"udp-meter", &dst).await.unwrap();
+        let mut recv_buf = [0u8; 64];
+        let (n, src) = counted_pc.recv_from(&mut recv_buf).await.unwrap();
+        assert_eq!(&recv_buf[..n], b"udp-meter");
+        assert_eq!(src.to_socket_addr(), Some(echo_addr));
+        assert_eq!(udp_up.value(), 9);
+        assert_eq!(udp_down.value(), 9);
+
+        // 2. Test `PacketAddrStreamWrapper` (`is_stream = true`) + `StatCounterStream`
         let cli_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let pkt_conn: BoxedPacketConn = Box::new(TokioUdpPacketConn::new(cli_udp));
         let wrapper: BoxedTransportStream = Box::new(PacketAddrStreamWrapper::new(pkt_conn, true));
@@ -444,7 +456,7 @@ mod tests {
         let mut resp_seg = vec![0u8; seg_len];
         counted.read_exact(&mut resp_seg).await.unwrap();
 
-        let (src_dest, payload) = decode_packet_addr_datagram(&resp_seg).unwrap();
+        let (src_dest, payload) = decode_packet_addr_destination(&resp_seg).unwrap();
         assert_eq!(src_dest.to_socket_addr(), Some(echo_addr));
         assert_eq!(payload, b"full-cone-ping");
         assert_eq!(write_c.value(), encoded.len() as i64);

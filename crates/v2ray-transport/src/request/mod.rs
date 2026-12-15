@@ -1,5 +1,7 @@
 use crate::{internet, mkcp, sockopt, tagged, tcp};
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use bytes::{Buf, BufMut, BytesMut};
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -148,6 +150,7 @@ enum AssemblerKind {
 struct ResolvedRequestSpec {
     path: String,
     host_override: Option<String>,
+    no_decoding_session_tag: bool,
     assembler: AssemblerKind,
 }
 
@@ -175,6 +178,7 @@ fn resolve_request_spec(stream_config: Option<&StreamConfig>) -> V2Result<Resolv
 fn parse_assembly_spec(cfg: &AssemblyConfig) -> V2Result<ResolvedRequestSpec> {
     let mut path = "/".to_owned();
     let mut host_override = None;
+    let mut no_decoding_session_tag = false;
 
     if let Some(rt_any) = &cfg.roundtripper {
         let bare = strip_type_url(&rt_any.type_url);
@@ -194,6 +198,7 @@ fn parse_assembly_spec(cfg: &AssemblyConfig) -> V2Result<ResolvedRequestSpec> {
             }
         } else if bare == <HttpRtServerConfig as prost::Name>::full_name() {
             let s = unpack_any::<HttpRtServerConfig>(rt_any)?;
+            no_decoding_session_tag = s.no_decoding_session_tag;
             if let Some(h) = s.http {
                 if !h.path.is_empty() {
                     path = parse_stereotype_url_path(&h.path);
@@ -259,6 +264,7 @@ fn parse_assembly_spec(cfg: &AssemblyConfig) -> V2Result<ResolvedRequestSpec> {
     Ok(ResolvedRequestSpec {
         path,
         host_override,
+        no_decoding_session_tag,
         assembler,
     })
 }
@@ -298,11 +304,106 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|i| i + 4)
 }
 
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body (including optional chunk extensions and
+/// trailing headers) up to `MAX_HTTP_POLL_BODY` bytes.
+async fn read_http_chunked_body(
+    conn: &mut BoxedTransportStream,
+    buf: &mut BytesMut,
+) -> V2Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut scratch = [0u8; 4096];
+
+    loop {
+        let line_end = loop {
+            if let Some(pos) = find_crlf(buf) {
+                break pos;
+            }
+            if buf.len() > 8192 {
+                return Err(V2Error::protocol("HTTP chunk-size line exceeded 8KiB"));
+            }
+            let n = conn.read(&mut scratch).await?;
+            if n == 0 {
+                return Err(V2Error::protocol("unexpected EOF in HTTP chunk-size line"));
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        };
+
+        let line = std::str::from_utf8(&buf[..line_end])
+            .map_err(|_| V2Error::protocol("non-UTF8 HTTP chunk-size line"))?;
+        let hex_size = line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| V2Error::protocol(format!("invalid HTTP chunk size `{hex_size}`")))?;
+        buf.advance(line_end + 2);
+
+        if chunk_size == 0 {
+            // Consume optional trailer headers terminated by an empty CRLF line
+            loop {
+                let tr_end = loop {
+                    if let Some(pos) = find_crlf(buf) {
+                        break pos;
+                    }
+                    if buf.len() > 16384 {
+                        return Err(V2Error::protocol("HTTP chunked trailer exceeded 16KiB"));
+                    }
+                    let n = conn.read(&mut scratch).await?;
+                    if n == 0 {
+                        return Err(V2Error::protocol("unexpected EOF in HTTP chunked trailer"));
+                    }
+                    buf.extend_from_slice(&scratch[..n]);
+                };
+                buf.advance(tr_end + 2);
+                if tr_end == 0 {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+
+        if body.len().saturating_add(chunk_size) > MAX_HTTP_POLL_BODY {
+            return Err(V2Error::protocol("HTTP chunked body exceeded max limit"));
+        }
+
+        while buf.len() < chunk_size + 2 {
+            let n = conn.read(&mut scratch).await?;
+            if n == 0 {
+                return Err(V2Error::protocol("truncated HTTP chunked payload"));
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+
+        body.extend_from_slice(&buf[..chunk_size]);
+        buf.advance(chunk_size);
+        if &buf[..2] != b"\r\n" {
+            return Err(V2Error::protocol("missing CRLF after HTTP chunk payload"));
+        }
+        buf.advance(2);
+    }
+}
+
+/// Encode raw session tag bytes with URL-safe unpadded Base64 (`httprt.go:66`).
+pub fn encode_session_id_header(raw_tag: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(raw_tag)
+}
+
+/// Decode `X-Session-ID` header using URL-safe unpadded Base64 (matching Go `httprt.go:140`).
+pub fn decode_session_id_header(header_val: &str, no_decoding: bool) -> V2Result<Vec<u8>> {
+    if no_decoding {
+        return Ok(header_val.as_bytes().to_vec());
+    }
+    URL_SAFE_NO_PAD
+        .decode(header_val.trim())
+        .map_err(|e| V2Error::protocol(format!("invalid base64url X-Session-ID: {e}")))
+}
+
 async fn read_http_message(
     conn: &mut BoxedTransportStream,
     buf: &mut BytesMut,
     is_request: bool,
-) -> V2Result<(String, Vec<u8>)> {
+) -> V2Result<(String, Vec<u8>, bool)> {
     let mut scratch = [0u8; 4096];
     let hdr_end = loop {
         if let Some(end) = find_header_end(buf) {
@@ -318,7 +419,9 @@ async fn read_http_message(
         buf.extend_from_slice(&scratch[..n]);
     };
 
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut conn_close = false;
     let mut session_tag = String::new();
 
     if is_request {
@@ -328,19 +431,33 @@ async fn read_http_message(
             Ok(httparse::Status::Complete(_)) => {}
             _ => return Err(V2Error::protocol("malformed HTTP polling request")),
         }
-        if let Some(p) = req.path {
-            if let Some((_, qs)) = p.split_once("session=") {
-                session_tag = qs.split('&').next().unwrap_or("").to_owned();
-            }
-        }
         for h in req.headers.iter() {
-            if h.name.eq_ignore_ascii_case("content-length") {
-                if let Ok(s) = std::str::from_utf8(h.value) {
-                    content_len = s.trim().parse().unwrap_or(0);
-                }
-            } else if session_tag.is_empty() && h.name.eq_ignore_ascii_case("x-session-id") {
+            if h.name.eq_ignore_ascii_case("x-session-id") {
                 if let Ok(s) = std::str::from_utf8(h.value) {
                     session_tag = s.trim().to_owned();
+                }
+            } else if h.name.eq_ignore_ascii_case("content-length") {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    content_len = s.trim().parse().ok();
+                }
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+            } else if h.name.eq_ignore_ascii_case("connection") {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.to_ascii_lowercase().contains("close") {
+                        conn_close = true;
+                    }
+                }
+            }
+        }
+        if session_tag.is_empty() {
+            if let Some(p) = req.path {
+                if let Some((_, qs)) = p.split_once("session=") {
+                    session_tag = qs.split('&').next().unwrap_or("").to_owned();
                 }
             }
         }
@@ -360,34 +477,73 @@ async fn read_http_message(
         for h in resp.headers.iter() {
             if h.name.eq_ignore_ascii_case("content-length") {
                 if let Ok(s) = std::str::from_utf8(h.value) {
-                    content_len = s.trim().parse().unwrap_or(0);
+                    content_len = s.trim().parse().ok();
+                }
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+            } else if h.name.eq_ignore_ascii_case("connection") {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.to_ascii_lowercase().contains("close") {
+                        conn_close = true;
+                    }
                 }
             }
         }
     }
 
-    if content_len > MAX_HTTP_POLL_BODY {
-        return Err(V2Error::protocol("HTTP polling body too large"));
-    }
     let _ = buf.split_to(hdr_end);
-    while buf.len() < content_len {
-        let n = conn.read(&mut scratch).await?;
-        if n == 0 {
-            return Err(V2Error::protocol("truncated HTTP polling body"));
+    let body = if is_chunked {
+        read_http_chunked_body(conn, buf).await?
+    } else if let Some(cl) = content_len {
+        if cl > MAX_HTTP_POLL_BODY {
+            return Err(V2Error::protocol("HTTP polling body too large"));
         }
-        buf.extend_from_slice(&scratch[..n]);
-    }
-    let body = buf.split_to(content_len).to_vec();
-    Ok((session_tag, body))
+        while buf.len() < cl {
+            let n = conn.read(&mut scratch).await?;
+            if n == 0 {
+                return Err(V2Error::protocol("truncated HTTP polling body"));
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+        buf.split_to(cl).to_vec()
+    } else if !is_request && conn_close {
+        let mut out = buf.split().to_vec();
+        loop {
+            let n = conn.read(&mut scratch).await?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > MAX_HTTP_POLL_BODY {
+                return Err(V2Error::protocol("HTTP close-delimited body too large"));
+            }
+            out.extend_from_slice(&scratch[..n]);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    Ok((session_tag, body, conn_close))
 }
 
 struct SimpleChannelStream {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     tx_notify: Arc<Notify>,
     rx: mpsc::Receiver<Vec<u8>>,
     rx_buf: BytesMut,
     max_chunk: usize,
     eof: bool,
+}
+
+impl Drop for SimpleChannelStream {
+    fn drop(&mut self) {
+        self.tx = None;
+        self.tx_notify.notify_one();
+    }
 }
 
 impl AsyncRead for SimpleChannelStream {
@@ -432,8 +588,14 @@ impl AsyncWrite for SimpleChannelStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let Some(tx) = &self.tx else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "request polling stream shut down",
+            )));
+        };
         let take = buf.len().min(self.max_chunk);
-        match self.tx.try_send(buf[..take].to_vec()) {
+        match tx.try_send(buf[..take].to_vec()) {
             Ok(()) => {
                 self.tx_notify.notify_one();
                 Poll::Ready(Ok(take))
@@ -457,7 +619,9 @@ impl AsyncWrite for SimpleChannelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.tx = None;
+        self.tx_notify.notify_one();
         Poll::Ready(Ok(()))
     }
 }
@@ -497,10 +661,38 @@ impl ServerPollingSlot {
     }
 }
 
+async fn dial_request_http_conn(
+    ctx: &SessionContext,
+    dest: &Destination,
+    host_override: Option<&str>,
+    stream_config: Option<&StreamConfig>,
+    env: &TransportEnv,
+    instance: &InstanceHandle,
+) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
+    let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
+    let (raw_conn, raw_meta) =
+        tagged::dial_system_stream(ctx, dest.clone(), sock_cfg, instance).await?;
+    let sni_fb = host_override.or_else(|| dest.address.as_domain());
+    internet::wrap_security_client(
+        raw_conn,
+        raw_meta,
+        stream_config,
+        sni_fb,
+        Some(&["http/1.1"]),
+        env,
+        instance,
+    )
+    .await
+}
+
 #[async_trait]
 impl TransportPlugin for RequestTransport {
     fn protocol_name(&self) -> &'static str {
         "request"
+    }
+
+    fn handles_own_security(&self) -> bool {
+        true
     }
 
     async fn dial_stream(
@@ -514,21 +706,14 @@ impl TransportPlugin for RequestTransport {
         let spec = resolve_request_spec(stream_config)?;
         let mut sid_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut sid_bytes);
-        let session_hex = hex::encode(sid_bytes);
+        // REV-P0-33: Match Go `httprt/httprt.go:66,73` (`X-Session-ID: URL_SAFE_NO_PAD(tag)`)
+        let session_id_hdr = encode_session_id_header(&sid_bytes);
 
-        let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
-        let (raw_conn, raw_meta) =
-            tagged::dial_system_stream(ctx, dest.clone(), sock_cfg, instance).await?;
-        let sni_fb = spec
-            .host_override
-            .as_deref()
-            .or_else(|| dest.address.as_domain());
-        let (mut http_conn, meta) = internet::wrap_security_client(
-            raw_conn,
-            raw_meta,
+        let (mut http_conn, meta) = dial_request_http_conn(
+            ctx,
+            &dest,
+            spec.host_override.as_deref(),
             stream_config,
-            sni_fb,
-            Some(&["http/1.1"]),
             env,
             instance,
         )
@@ -538,7 +723,8 @@ impl TransportPlugin for RequestTransport {
             .host_override
             .clone()
             .unwrap_or_else(|| dest.host_port_string());
-        let uri_with_sid = format!("{}?session={session_hex}", spec.path);
+        let req_path = spec.path.clone();
+        let host_override = spec.host_override.clone();
         let cancel = env.instance_cancel().child_token();
 
         match spec.assembler {
@@ -562,33 +748,62 @@ impl TransportPlugin for RequestTransport {
                 tokio::spawn(async move {
                     let mut resp_buf = BytesMut::with_capacity(8192);
                     let mut poll_ms = initial_poll_ms;
+                    let mut retry_body: Option<Vec<u8>> = None;
+                    let mut consecutive_failures = 0u32;
 
                     loop {
-                        let mut body = Vec::new();
-                        while let Ok(chunk) = up_rx.try_recv() {
-                            body.extend_from_slice(&chunk);
-                            if body.len() >= max_write_size {
-                                break;
-                            }
+                        if down_tx.is_closed() && retry_body.is_none() {
+                            break;
                         }
 
-                        if body.is_empty() {
-                            tokio::select! {
-                                _ = cancel.cancelled() => break,
-                                _ = loop_notify.notified() => {
-                                    while let Ok(chunk) = up_rx.try_recv() {
-                                        body.extend_from_slice(&chunk);
-                                        if body.len() >= max_write_size {
+                        let body = if let Some(pending) = retry_body.take() {
+                            pending
+                        } else {
+                            let mut b = Vec::new();
+                            let mut up_closed = false;
+                            loop {
+                                match up_rx.try_recv() {
+                                    Ok(chunk) => {
+                                        b.extend_from_slice(&chunk);
+                                        if b.len() >= max_write_size {
                                             break;
                                         }
                                     }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        up_closed = true;
+                                        break;
+                                    }
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
                             }
-                        }
+
+                            if b.is_empty() && !up_closed {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = down_tx.closed() => break,
+                                    _ = loop_notify.notified() => {
+                                        while let Ok(chunk) = up_rx.try_recv() {
+                                            b.extend_from_slice(&chunk);
+                                            if b.len() >= max_write_size {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                                }
+                            } else if b.is_empty() && up_closed {
+                                // Write side shut down; still allow reading remaining downlink polls
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = down_tx.closed() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                                }
+                            }
+                            b
+                        };
 
                         let req_head = format!(
-                            "POST {uri_with_sid} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+                            "POST {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nX-Session-ID: {session_id_hdr}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
 
@@ -603,7 +818,8 @@ impl TransportPlugin for RequestTransport {
                         .await;
 
                         match roundtrip {
-                            Ok((_, down_bytes)) => {
+                            Ok((_, down_bytes, conn_close)) => {
+                                consecutive_failures = 0;
                                 if !down_bytes.is_empty() || !body.is_empty() {
                                     poll_ms = initial_poll_ms;
                                 } else {
@@ -614,28 +830,38 @@ impl TransportPlugin for RequestTransport {
                                 {
                                     break;
                                 }
+                                if conn_close {
+                                    resp_buf.clear();
+                                    let Ok((new_conn, _)) = dial_request_http_conn(
+                                        &ctx_c,
+                                        &dest_c,
+                                        host_override.as_deref(),
+                                        sc_c.as_ref(),
+                                        &env_c,
+                                        &inst_c,
+                                    )
+                                    .await
+                                    else {
+                                        break;
+                                    };
+                                    http_conn = new_conn;
+                                }
                             }
                             Err(_) => {
-                                // Reconnect underlying HTTP keep-alive socket transparently
-                                resp_buf.clear();
-                                let sock_ref =
-                                    sc_c.as_ref().and_then(|s| s.socket_settings.as_ref());
-                                let Ok((rc, rm)) = tagged::dial_system_stream(
-                                    &ctx_c,
-                                    dest_c.clone(),
-                                    sock_ref,
-                                    &inst_c,
-                                )
-                                .await
-                                else {
+                                // REV-P0-33: Preserve in-flight `body` & pass `host_override` for TLS SNI on reconnect!
+                                consecutive_failures += 1;
+                                if !body.is_empty() {
+                                    retry_body = Some(body);
+                                }
+                                if consecutive_failures > 5 {
                                     break;
-                                };
-                                let Ok((sc_stream, _)) = internet::wrap_security_client(
-                                    rc,
-                                    rm,
+                                }
+                                resp_buf.clear();
+                                let Ok((sc_stream, _)) = dial_request_http_conn(
+                                    &ctx_c,
+                                    &dest_c,
+                                    host_override.as_deref(),
                                     sc_c.as_ref(),
-                                    dest_c.address.as_domain(),
-                                    Some(&["http/1.1"]),
                                     &env_c,
                                     &inst_c,
                                 )
@@ -651,7 +877,7 @@ impl TransportPlugin for RequestTransport {
 
                 Ok((
                     Box::new(SimpleChannelStream {
-                        tx: up_tx,
+                        tx: Some(up_tx),
                         tx_notify: up_notify,
                         rx: down_rx,
                         rx_buf: BytesMut::new(),
@@ -687,58 +913,115 @@ impl TransportPlugin for RequestTransport {
                     cancel.clone(),
                 );
 
+                let ctx_c = ctx.clone();
+                let dest_c = dest.clone();
+                let sc_c = stream_config.cloned();
+                let env_c = env.clone();
+                let inst_c = instance.clone();
+
                 tokio::spawn(async move {
                     let mut resp_buf = BytesMut::with_capacity(8192);
+                    let mut retry_body: Option<Vec<u8>> = None;
+                    let mut consecutive_failures = 0u32;
+
                     loop {
-                        let mut batch = Vec::new();
-                        let mut batch_bytes = 0usize;
-                        while let Ok(pkt) = pkt_out_rx.try_recv() {
-                            batch_bytes += 2 + pkt.len();
-                            batch.push(pkt);
-                            if batch_bytes >= max_req_size {
-                                break;
-                            }
+                        if seg_in_tx.is_closed() {
+                            break;
                         }
-                        if batch.is_empty() {
-                            tokio::select! {
-                                _ = cancel.cancelled() => break,
-                                _ = out_notify.notified() => {
-                                    while let Ok(pkt) = pkt_out_rx.try_recv() {
-                                        batch_bytes += 2 + pkt.len();
-                                        batch.push(pkt);
-                                        if batch_bytes >= max_req_size {
-                                            break;
+                        let body = if let Some(pending) = retry_body.take() {
+                            pending
+                        } else {
+                            let mut batch = Vec::new();
+                            let mut batch_bytes = 0usize;
+                            while let Ok(pkt) = pkt_out_rx.try_recv() {
+                                batch_bytes += 2 + pkt.len();
+                                batch.push(pkt);
+                                if batch_bytes >= max_req_size {
+                                    break;
+                                }
+                            }
+                            if batch.is_empty() {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = seg_in_tx.closed() => break,
+                                    _ = out_notify.notified() => {
+                                        while let Ok(pkt) = pkt_out_rx.try_recv() {
+                                            batch_bytes += 2 + pkt.len();
+                                            batch.push(pkt);
+                                            if batch_bytes >= max_req_size {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(initial_poll_ms)) => {}
+                                }
+                            }
+                            pack_datagram_batch(&batch)
+                        };
+
+                        let req_head = format!(
+                            "POST {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nX-Session-ID: {session_id_hdr}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let roundtrip = async {
+                            http_conn.write_all(req_head.as_bytes()).await?;
+                            if !body.is_empty() {
+                                http_conn.write_all(&body).await?;
+                            }
+                            http_conn.flush().await?;
+                            read_http_message(&mut http_conn, &mut resp_buf, false).await
+                        }
+                        .await;
+
+                        match roundtrip {
+                            Ok((_, down_body, conn_close)) => {
+                                consecutive_failures = 0;
+                                for raw_pkt in unpack_datagram_batch(&down_body) {
+                                    if let Ok(segs) = codec.decode_segments(&raw_pkt) {
+                                        if !segs.is_empty() && seg_in_tx.send(segs).await.is_err() {
+                                            return;
                                         }
                                     }
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(initial_poll_ms)) => {}
-                            }
-                        }
-
-                        let body = pack_datagram_batch(&batch);
-                        let req_head = format!(
-                            "POST {uri_with_sid} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
-                        if http_conn.write_all(req_head.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if !body.is_empty() && http_conn.write_all(&body).await.is_err() {
-                            break;
-                        }
-                        if http_conn.flush().await.is_err() {
-                            break;
-                        }
-                        let Ok((_, down_body)) =
-                            read_http_message(&mut http_conn, &mut resp_buf, false).await
-                        else {
-                            break;
-                        };
-                        for raw_pkt in unpack_datagram_batch(&down_body) {
-                            if let Ok(segs) = codec.decode_segments(&raw_pkt) {
-                                if !segs.is_empty() && seg_in_tx.send(segs).await.is_err() {
-                                    return;
+                                if conn_close {
+                                    resp_buf.clear();
+                                    let Ok((new_conn, _)) = dial_request_http_conn(
+                                        &ctx_c,
+                                        &dest_c,
+                                        host_override.as_deref(),
+                                        sc_c.as_ref(),
+                                        &env_c,
+                                        &inst_c,
+                                    )
+                                    .await
+                                    else {
+                                        break;
+                                    };
+                                    http_conn = new_conn;
                                 }
+                            }
+                            Err(_) => {
+                                consecutive_failures += 1;
+                                if !body.is_empty() {
+                                    retry_body = Some(body);
+                                }
+                                if consecutive_failures > 5 {
+                                    break;
+                                }
+                                resp_buf.clear();
+                                let Ok((new_conn, _)) = dial_request_http_conn(
+                                    &ctx_c,
+                                    &dest_c,
+                                    host_override.as_deref(),
+                                    sc_c.as_ref(),
+                                    &env_c,
+                                    &inst_c,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                http_conn = new_conn;
                             }
                         }
                     }
@@ -805,13 +1088,18 @@ impl TransportPlugin for RequestTransport {
                             };
 
                             let mut req_buf = BytesMut::with_capacity(8192);
-                            while let Ok((sid, req_body)) =
+                            while let Ok((sid, req_body, req_conn_close)) =
                                 read_http_message(&mut http_conn, &mut req_buf, true).await
                             {
                                 let session_key = if sid.is_empty() {
                                     peer_addr.to_string()
-                                } else {
+                                } else if rspec.no_decoding_session_tag {
                                     sid
+                                } else {
+                                    match decode_session_id_header(&sid, false) {
+                                        Ok(decoded) => hex::encode(decoded),
+                                        Err(_) => sid,
+                                    }
                                 };
 
                                 let is_packet_conn =
@@ -841,7 +1129,7 @@ impl TransportPlugin for RequestTransport {
                                             });
                                             cb(
                                                 Box::new(SimpleChannelStream {
-                                                    tx: app_tx,
+                                                    tx: Some(app_tx),
                                                     tx_notify: app_notify,
                                                     rx: in_rx,
                                                     rx_buf: BytesMut::new(),
@@ -938,6 +1226,9 @@ impl TransportPlugin for RequestTransport {
                                     break;
                                 }
                                 if http_conn.flush().await.is_err() {
+                                    break;
+                                }
+                                if req_conn_close {
                                     break;
                                 }
                             }
@@ -1064,5 +1355,126 @@ mod tests {
         mekya_client.read_exact(&mut mekya_reply).await.unwrap();
         assert_eq!(&mekya_reply, b"hello-mekya!!");
         mekya_ln.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_x_session_id_url_safe_no_pad_chunked_decode_and_shutdown() {
+        // 1. URL_SAFE_NO_PAD X-Session-ID roundtrip (contains `+`/`/` in std base64 -> `-`/`_` here, no `=`)
+        let raw_tag = [0xfbu8, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        let encoded = encode_session_id_header(&raw_tag);
+        assert!(!encoded.contains('='));
+        assert!(!encoded.contains('+'));
+        assert!(!encoded.contains('/'));
+        assert_eq!(decode_session_id_header(&encoded, false).unwrap(), raw_tag);
+
+        // 2. HTTP/1.1 Transfer-Encoding: chunked response decoding (including chunk-ext & trailer)
+        let (cli_end, mut srv_end) = tokio::io::duplex(4096);
+        let chunked_resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: keep-alive\r\n",
+            "\r\n",
+            "5;ext=1\r\n",
+            "hello\r\n",
+            "7\r\n",
+            "-world!\r\n",
+            "0\r\n",
+            "X-Trailer: ok\r\n",
+            "\r\n"
+        );
+        srv_end.write_all(chunked_resp.as_bytes()).await.unwrap();
+        let mut boxed_cli: BoxedTransportStream = Box::new(cli_end);
+        let mut buf = BytesMut::new();
+        let (_, body, conn_close) = read_http_message(&mut boxed_cli, &mut buf, false)
+            .await
+            .unwrap();
+        assert_eq!(body, b"hello-world!");
+        assert!(!conn_close);
+
+        // 3. Client sends X-Session-ID header, handles chunked server response & reconnect body retry,
+        //    and `poll_shutdown` closes write side cleanly!
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        let tcp_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_ln.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            // Connection 1: drop immediately on first non-empty POST to force reconnect + retry body!
+            let mut got_session_id = String::new();
+            let mut dropped_once = false;
+            loop {
+                let (tcp, _) = tcp_ln.accept().await.unwrap();
+                let mut stream: BoxedTransportStream = Box::new(tcp);
+                let mut rbuf = BytesMut::new();
+                while let Ok((sid, req_body, _)) = read_http_message(&mut stream, &mut rbuf, true).await {
+                    assert!(!sid.is_empty());
+                    assert!(decode_session_id_header(&sid, false).is_ok());
+                    if got_session_id.is_empty() {
+                        got_session_id = sid.clone();
+                    } else {
+                        assert_eq!(got_session_id, sid);
+                    }
+                    if !req_body.is_empty() && !dropped_once {
+                        dropped_once = true;
+                        // Abruptly close TCP socket to verify client preserves `req_body` across reconnect!
+                        break;
+                    }
+                    if !req_body.is_empty() {
+                        // Reply using Transfer-Encoding: chunked!
+                        let hex_len = format!("{:x}", req_body.len());
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{hex_len}\r\n"
+                        );
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.write_all(&req_body).await.unwrap();
+                        stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+                        stream.flush().await.unwrap();
+                        return;
+                    }
+                    let empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                    stream.write_all(empty.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+            }
+        });
+
+        let meek_sc = StreamConfig {
+            protocol_name: "meek".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "meek".into(),
+                settings: Some(pack_any(&MeekConfig {
+                    url: "http://cdn.meek.test/poll".into(),
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (mut client, _) = internet::dial_stream(
+            &SessionContext::new(),
+            Destination::from_socket_addr(Network::Tcp, addr),
+            Some(&meek_sc),
+            &env,
+            &inst.handle(),
+        )
+        .await
+        .unwrap();
+
+        client.write_all(b"retry-me-ok!").await.unwrap();
+        let mut reply = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+            .await
+            .expect("client must recover body across reconnect and decode chunked reply")
+            .unwrap();
+        assert_eq!(&reply, b"retry-me-ok!");
+
+        // poll_shutdown must close write half so subsequent writes fail cleanly
+        client.shutdown().await.unwrap();
+        assert!(client.write(b"after-shutdown").await.is_err());
+        srv_task.await.unwrap();
     }
 }

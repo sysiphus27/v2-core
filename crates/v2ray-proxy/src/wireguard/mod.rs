@@ -39,13 +39,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use v2ray_common::packetaddr::{PACKET_ADDR_DOMAIN, SEQ_PACKET_ADDR_DOMAIN};
 use v2ray_common::{
@@ -295,6 +295,9 @@ pub struct WgPeerTunnel {
     last_peer_tai64n: Option<[u8; 12]>,
     cached_cookie: Option<([u8; 16], Instant)>,
     pending_init: Option<PendingInitiation>,
+    /// Responder-side newly derived keypair awaiting the initiator's first Type 4 transport packet
+    /// before promoting to `current_session` (WireGuard spec §5.4).
+    next_session: Option<ActiveTransportSession>,
     current_session: Option<ActiveTransportSession>,
     previous_session: Option<ActiveTransportSession>,
 
@@ -330,6 +333,7 @@ impl WgPeerTunnel {
             last_peer_tai64n: None,
             cached_cookie: None,
             pending_init: None,
+            next_session: None,
             current_session: None,
             previous_session: None,
             last_sent: None,
@@ -505,9 +509,9 @@ impl WgPeerTunnel {
         debug_assert_eq!(resp.len(), WG_RESPONSE_LEN);
 
         let now = Instant::now();
-        self.previous_session = self.current_session.take();
-        // Responder receives with initiator's send key (`t_i_send`) and sends with `t_i_recv`!
-        self.current_session = Some(ActiveTransportSession {
+        // WireGuard spec §5.4 (`REV-P1-10`): responder stages newly derived keys in `next_session`
+        // until the initiator proves receipt by sending a valid Type 4 packet!
+        self.next_session = Some(ActiveTransportSession {
             local_index,
             peer_index,
             send_key: t_i_recv,
@@ -676,20 +680,37 @@ impl WgPeerTunnel {
                 let ct = &packet[16..];
 
                 let now = Instant::now();
-                let target_sess = if self
+                enum MatchedSlot {
+                    Current,
+                    Previous,
+                    Next,
+                }
+                let slot = if self
                     .current_session
                     .as_ref()
                     .is_some_and(|s| s.local_index == receiver_index)
                 {
-                    self.current_session.as_mut().unwrap()
+                    MatchedSlot::Current
                 } else if self
                     .previous_session
                     .as_ref()
                     .is_some_and(|s| s.local_index == receiver_index)
                 {
-                    self.previous_session.as_mut().unwrap()
+                    MatchedSlot::Previous
+                } else if self
+                    .next_session
+                    .as_ref()
+                    .is_some_and(|s| s.local_index == receiver_index)
+                {
+                    MatchedSlot::Next
                 } else {
                     return Err(V2Error::crypto("unknown WireGuard Type 4 receiver_index"));
+                };
+
+                let target_sess = match slot {
+                    MatchedSlot::Current => self.current_session.as_mut().unwrap(),
+                    MatchedSlot::Previous => self.previous_session.as_mut().unwrap(),
+                    MatchedSlot::Next => self.next_session.as_mut().unwrap(),
                 };
 
                 if now.saturating_duration_since(target_sess.established_at) >= WG_REJECT_AFTER_TIME
@@ -699,8 +720,16 @@ impl WgPeerTunnel {
 
                 let mut plain = wg_aead_open(&target_sess.recv_key, counter, ct, &[])?;
                 // Verify anti-replay window strictly AFTER ChaCha20-Poly1305 tag verification!
-                if !target_sess.replay_window.accept(counter) {
+                if !target_sess.replay_window.check(counter) {
                     return Err(V2Error::crypto("WireGuard replayed Type 4 counter rejected"));
+                }
+
+                // Promote responder's staged `next_session` -> `current_session` once verified!
+                if matches!(slot, MatchedSlot::Next) {
+                    if let Some(promoted) = self.next_session.take() {
+                        self.previous_session = self.current_session.take();
+                        self.current_session = Some(promoted);
+                    }
                 }
 
                 self.last_received = Some(now);
@@ -854,6 +883,23 @@ fn extract_dst_ip_from_l3(pkt: &[u8]) -> Option<IpAddr> {
     }
 }
 
+fn extract_src_ip_from_l3(pkt: &[u8]) -> Option<IpAddr> {
+    if pkt.is_empty() {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            pkt[12], pkt[13], pkt[14], pkt[15],
+        ))),
+        6 if pkt.len() >= 40 => {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&pkt[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(oct)))
+        }
+        _ => None,
+    }
+}
+
 // ============================================================================
 // 3. 60s Sent-Without-Receive Self-Healing Underlay (`wgReconnectingConnAdaptor.go`)
 // ============================================================================
@@ -999,12 +1045,14 @@ impl PacketConn for StreamBackedPacketConn {
 /// - Replaces the underlying `PacketConn` prior to `send_to` if `no_receive_timeout` (`Some(60s)` by
 ///   default, `None` when `outbound_no_receive_timeout_sec == Some(0)`) has elapsed since the last
 ///   received packet while packets have been transmitted on the current generation.
+/// - Uses a level-triggered `watch::Sender<u64>` generation channel so `recv_from` can NEVER miss
+///   a socket replacement wakeup (`REV-P0-27`).
 pub struct ReconnectingWgUnderlay {
     factory: Arc<dyn UnderlayPacketFactory>,
     no_receive_timeout: Option<Duration>,
     state: AsyncMutex<UnderlayGenerationState>,
     generation_counter: AtomicU64,
-    replace_notify: Notify,
+    gen_tx: watch::Sender<u64>,
 }
 
 struct UnderlayGenerationState {
@@ -1019,6 +1067,7 @@ impl ReconnectingWgUnderlay {
         factory: Arc<dyn UnderlayPacketFactory>,
         no_receive_timeout: Option<Duration>,
     ) -> Self {
+        let (gen_tx, _) = watch::channel(0u64);
         Self {
             factory,
             no_receive_timeout,
@@ -1029,7 +1078,7 @@ impl ReconnectingWgUnderlay {
                 sent_since_recv: false,
             }),
             generation_counter: AtomicU64::new(0),
-            replace_notify: Notify::new(),
+            gen_tx,
         }
     }
 
@@ -1057,7 +1106,7 @@ impl ReconnectingWgUnderlay {
             g.conn = Some(Arc::clone(&fresh));
             self.generation_counter
                 .store(g.generation, Ordering::Release);
-            self.replace_notify.notify_waiters();
+            let _ = self.gen_tx.send(g.generation);
             return Ok((fresh, g.generation));
         }
         Ok((Arc::clone(g.conn.as_ref().unwrap()), g.generation))
@@ -1069,7 +1118,7 @@ impl ReconnectingWgUnderlay {
             if let Some(old) = g.conn.take() {
                 let _ = old.close().await;
             }
-            self.replace_notify.notify_waiters();
+            let _ = self.gen_tx.send(g.generation.wrapping_add(1));
         }
     }
 
@@ -1091,10 +1140,11 @@ impl ReconnectingWgUnderlay {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> V2Result<(usize, Destination)> {
+        let mut gen_rx = self.gen_tx.subscribe();
         loop {
             let (conn, gen_id) = {
                 let mut g = self.state.lock().await;
-                if let Some(c) = &g.conn {
+                let pair = if let Some(c) = &g.conn {
                     (Arc::clone(c), g.generation)
                 } else {
                     let fresh = Arc::new(self.factory.create().await?);
@@ -1104,14 +1154,18 @@ impl ReconnectingWgUnderlay {
                     g.conn = Some(Arc::clone(&fresh));
                     self.generation_counter
                         .store(g.generation, Ordering::Release);
+                    let _ = self.gen_tx.send(g.generation);
                     (fresh, g.generation)
-                }
+                };
+                // Snapshot current generation while holding `state` lock so a concurrent
+                // `get_or_replace_for_send` CANNOT race ahead of `gen_rx.changed()`!
+                let _ = *gen_rx.borrow_and_update();
+                pair
             };
 
-            let replaced = self.replace_notify.notified();
             tokio::select! {
-                () = replaced => {
-                    // Active generation was replaced due to send-without-recv timeout; loop onto new socket!
+                _ = gen_rx.changed() => {
+                    // Level-triggered generation change detected; loop onto new socket!
                     continue;
                 }
                 res = conn.recv_from(buf) => match res {
@@ -1414,11 +1468,17 @@ fn parse_endpoint_dest(ep: &str) -> V2Result<Destination> {
     Ok(Destination::udp(Address::parse(clean_host), port))
 }
 
+type RedialRequest = oneshot::Sender<V2Result<BoxedPacketConn>>;
+
 struct WireguardSharedSession {
     cmd_tx: mpsc::UnboundedSender<StackCommand>,
     wakeup: Arc<Notify>,
     cancel: CancellationToken,
     underlay: Arc<ReconnectingWgUnderlay>,
+    /// Queue of pending underlay redial requests serviced by active `WireguardOutbound::process`
+    /// callers using their live outbound `&dyn Dialer` (eliminating `SystemUdpFactory` leaks!).
+    redial_rx: Option<Arc<AsyncMutex<mpsc::Receiver<RedialRequest>>>>,
+    first_peer_ep: Destination,
 }
 
 #[async_trait]
@@ -1429,6 +1489,7 @@ impl TransientLifecycle for WireguardSharedSession {
 
     async fn close_transient(&self) -> V2Result<()> {
         self.cancel.cancel();
+        self.wakeup.notify_waiters();
         self.underlay.close().await;
         Ok(())
     }
@@ -1500,18 +1561,27 @@ fn build_smoltcp_interface(
     Ok(iface)
 }
 
-fn pick_peer_for_ip(peers: &[RuntimePeerEntry], dst_ip: IpAddr) -> usize {
-    let mut best_idx = 0usize;
+/// WireGuard Cryptokey Routing (`REV-P1-10`): longest-prefix `AllowedIPs` lookup returning `None`
+/// when no peer allows `dst_ip` (never silently misrouting to peer 0!).
+fn pick_peer_for_ip(peers: &[RuntimePeerEntry], dst_ip: IpAddr) -> Option<usize> {
+    let mut best_idx: Option<usize> = None;
     let mut best_prefix: Option<u8> = None;
     for (idx, p) in peers.iter().enumerate() {
         for cidr in &p.allowed_ips {
             if cidr.matches(dst_ip) && best_prefix.map_or(true, |bp| cidr.prefix >= bp) {
                 best_prefix = Some(cidr.prefix);
-                best_idx = idx;
+                best_idx = Some(idx);
             }
         }
     }
     best_idx
+}
+
+fn peer_allows_source_ip(peer: &RuntimePeerEntry, src_ip: IpAddr) -> bool {
+    if peer.allowed_ips.is_empty() {
+        return true;
+    }
+    peer.allowed_ips.iter().any(|c| c.matches(src_ip))
 }
 
 fn spawn_wireguard_reactor(
@@ -1519,6 +1589,8 @@ fn spawn_wireguard_reactor(
     stack_cfg: Option<&GvisorStackConfig>,
     underlay: Arc<ReconnectingWgUnderlay>,
     cancel: CancellationToken,
+    redial_rx: Option<Arc<AsyncMutex<mpsc::Receiver<RedialRequest>>>>,
+    first_peer_ep: Destination,
 ) -> V2Result<Arc<WireguardSharedSession>> {
     let priv_key = parse_wg_key_32(&wg_dev_cfg.private_key, "private_key")?;
     if wg_dev_cfg.peers.is_empty() {
@@ -1716,8 +1788,12 @@ fn spawn_wireguard_reactor(
             // 2. Encapsulate and transmit all outbound L3 IP packets emitted by smoltcp
             let now = Instant::now();
             while let Some(ip_pkt) = device.tx_queue.pop_front() {
-                let peer_idx = extract_dst_ip_from_l3(&ip_pkt)
-                    .map_or(0, |dst_ip| pick_peer_for_ip(&peers, dst_ip));
+                let Some(peer_idx) = extract_dst_ip_from_l3(&ip_pkt)
+                    .and_then(|dst_ip| pick_peer_for_ip(&peers, dst_ip))
+                else {
+                    // Drop packets with no matching `AllowedIPs` route (`REV-P1-10`).
+                    continue;
+                };
                 let peer = &mut peers[peer_idx];
 
                 if peer.tunnel.has_valid_session(now) {
@@ -1854,7 +1930,12 @@ fn spawn_wireguard_reactor(
                     for peer in &mut peers {
                         match peer.tunnel.decapsulate(raw) {
                             Ok(DecapsulatedWgPacket::IpPacket(ip_pkt)) => {
-                                device.rx_queue.push_back(ip_pkt);
+                                // Enforce WireGuard Cryptokey Routing reverse-path source IP filter (`REV-P1-10`).
+                                if extract_src_ip_from_l3(&ip_pkt)
+                                    .is_some_and(|src_ip| peer_allows_source_ip(peer, src_ip))
+                                {
+                                    device.rx_queue.push_back(ip_pkt);
+                                }
                                 break;
                             }
                             Ok(DecapsulatedWgPacket::HandshakeCompleted) => {
@@ -1885,6 +1966,8 @@ fn spawn_wireguard_reactor(
         wakeup,
         cancel,
         underlay,
+        redial_rx,
+        first_peer_ep,
     }))
 }
 
@@ -1941,6 +2024,8 @@ pub struct WireguardOutbound {
     env: ProxyEnv,
     instance: InstanceHandle,
     shared_slot: Mutex<Option<Arc<WireguardSharedSession>>>,
+    /// Serializes initial reactor startup so concurrent connections never spawn duplicate reactors (`REV-P0-27`).
+    init_lock: AsyncMutex<()>,
 }
 
 impl WireguardOutbound {
@@ -1979,6 +2064,7 @@ impl WireguardOutbound {
             env,
             instance,
             shared_slot: Mutex::new(None),
+            init_lock: AsyncMutex::new(()),
         })
     }
 
@@ -2059,6 +2145,16 @@ impl WireguardOutbound {
         ctx: &SessionContext,
         dialer: &dyn Dialer,
     ) -> V2Result<Arc<WireguardSharedSession>> {
+        // Fast path: already initialized and alive.
+        if let Some(existing) = self.shared_slot.lock().as_ref() {
+            if !existing.cancel.is_cancelled() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        // Serialized startup path (`REV-P0-27`): prevents concurrent connections from spawning
+        // duplicate leaked reactors!
+        let _init_guard = self.init_lock.lock().await;
         if let Some(existing) = self.shared_slot.lock().as_ref() {
             if !existing.cancel.is_cancelled() {
                 return Ok(Arc::clone(existing));
@@ -2067,31 +2163,40 @@ impl WireguardOutbound {
 
         let first_ep = parse_endpoint_dest(&self.wg_device.peers[0].endpoint)?;
         let prefer_v6 = matches!(first_ep.address, Address::Ip(IpAddr::V6(_)));
+        let cancel = self.env.instance_cancel().child_token();
 
-        let factory: Arc<dyn UnderlayPacketFactory> = if self.config.listen_on_system_network {
-            Arc::new(SystemUdpFactory { prefer_v6 })
+        let (factory, redial_rx): (
+            Arc<dyn UnderlayPacketFactory>,
+            Option<Arc<AsyncMutex<mpsc::Receiver<RedialRequest>>>>,
+        ) = if self.config.listen_on_system_network {
+            (Arc::new(SystemUdpFactory { prefer_v6 }), None)
         } else {
-            // Pre-dial initial logical underlay connection via `dialer` (which carries `&dyn Dialer`
-            // lifetime for this `process` call), and wrap a factory capable of creating/recreating
-            // logical packet connections when backed by an owned packet conn or initial dial!
+            // `REV-P0-27`: Pre-dial initial logical underlay connection via `dialer` and route ALL
+            // future self-healing reconnects back through an owned `LogicalDialerBrokerFactory`
+            // serviced by live outbound `dialer` calls (ZERO fallback to global `SystemUdpFactory`!).
             let underlay_ctx = self.make_underlay_ctx(ctx);
             let initial_conn = self
                 .dial_logical_packet_conn(&underlay_ctx, dialer, &first_ep)
                 .await?;
-            Arc::new(PreseededLogicalFactory {
-                seed: Mutex::new(Some(initial_conn)),
-                prefer_v6,
-                restricted: self.config.restricted,
-            })
+            let (rtx, rrx) = mpsc::channel::<RedialRequest>(16);
+            (
+                Arc::new(LogicalDialerBrokerFactory {
+                    seed: Mutex::new(Some(initial_conn)),
+                    redial_tx: rtx,
+                    cancel: cancel.clone(),
+                }),
+                Some(Arc::new(AsyncMutex::new(rrx))),
+            )
         };
 
         let underlay = Arc::new(ReconnectingWgUnderlay::new(factory, self.no_recv_timeout));
-        let cancel = self.env.instance_cancel().child_token();
         let session = spawn_wireguard_reactor(
             &self.wg_device,
             self.config.stack.as_ref(),
             underlay,
             cancel,
+            redial_rx,
+            first_ep,
         )?;
 
         let session_for_env = Arc::clone(&session);
@@ -2102,6 +2207,38 @@ impl WireguardOutbound {
 
         *self.shared_slot.lock() = Some(Arc::clone(&registered));
         Ok(registered)
+    }
+
+    /// Concurrently service underlay self-healing redial requests from `LogicalDialerBrokerFactory`
+    /// using the live outbound `&dyn Dialer` while an active `process()` session is running (`REV-P0-27`).
+    async fn service_underlay_redials(
+        &self,
+        parent_ctx: &SessionContext,
+        sess: &WireguardSharedSession,
+        dialer: &dyn Dialer,
+    ) {
+        let Some(rx_arc) = sess.redial_rx.as_ref() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        loop {
+            let req = {
+                let mut rx = rx_arc.lock().await;
+                tokio::select! {
+                    () = sess.cancel.cancelled() => return,
+                    () = parent_ctx.cancel.cancelled() => return,
+                    r = rx.recv() => match r {
+                        Some(req) => req,
+                        None => return,
+                    }
+                }
+            };
+            let underlay_ctx = self.make_underlay_ctx(parent_ctx);
+            let dialed = self
+                .dial_logical_packet_conn(&underlay_ctx, dialer, &sess.first_peer_ep)
+                .await;
+            let _ = req.send(dialed);
+        }
     }
 
     async fn dial_logical_packet_conn(
@@ -2163,28 +2300,35 @@ impl WireguardOutbound {
     }
 }
 
-struct PreseededLogicalFactory {
+/// Owned re-dialing logical UDP factory bound to the outbound `Dialer` (`REV-P0-27`):
+/// consumes the initial pre-seeded logical connection first, and delegates every subsequent
+/// self-healing reconnect back through `WireguardOutbound`'s live `Dialer` (NEVER falling back
+/// to a raw global `SystemUdpFactory` socket that would leak traffic outside `proxySettings`!).
+struct LogicalDialerBrokerFactory {
     seed: Mutex<Option<BoxedPacketConn>>,
-    prefer_v6: bool,
-    restricted: bool,
+    redial_tx: mpsc::Sender<RedialRequest>,
+    cancel: CancellationToken,
 }
 
 #[async_trait]
-impl UnderlayPacketFactory for PreseededLogicalFactory {
+impl UnderlayPacketFactory for LogicalDialerBrokerFactory {
     async fn create(&self) -> V2Result<BoxedPacketConn> {
         if let Some(conn) = self.seed.lock().take() {
             return Ok(conn);
         }
-        if self.restricted {
-            return Err(V2Error::other(
-                "restricted WireGuard logical underlay disconnected and requires outer redial",
-            ));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tokio::select! {
+            () = self.cancel.cancelled() => return Err(V2Error::Canceled),
+            send_res = self.redial_tx.send(reply_tx) => {
+                if send_res.is_err() {
+                    return Err(V2Error::other("WireGuard logical dialer broker closed"));
+                }
+            }
         }
-        SystemUdpFactory {
-            prefer_v6: self.prefer_v6,
+        tokio::select! {
+            () = self.cancel.cancelled() => Err(V2Error::Canceled),
+            res = reply_rx => res.map_err(|_| V2Error::other("WireGuard logical dialer broker canceled"))?,
         }
-        .create()
-        .await
     }
 }
 
@@ -2210,73 +2354,12 @@ impl OutboundProxy for WireguardOutbound {
         let sess = self.ensure_shared_session(ctx, dialer).await?;
         let policy = self.policy();
 
-        // 1. PacketAddr Full-Cone UDP (`sp.packet-addr.v2fly.arpa` / `st.packet-addr.v2fly.arpa`)
-        if let Some(mut pa_up) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
-            let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target)
-                .expect("PacketAddr destination verified");
-            let (tx, rx) = oneshot::channel();
-            sess.cmd_tx
-                .send(StackCommand::OpenUdp { reply: tx })
-                .map_err(|_| V2Error::other("WireGuard reactor closed"))?;
-            sess.wakeup.notify_one();
-            let mut udp_h = rx
-                .await
-                .map_err(|_| V2Error::other("WireGuard OpenUdp canceled"))??;
+        let redial_srv = self.service_underlay_redials(ctx, &sess, dialer);
 
-            let cancel = CancellationToken::new();
-            let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
-            let wakeup_tx = Arc::clone(&udp_h.wakeup);
-            let utx = udp_h.tx.clone();
-
-            let t_up = timer.clone();
-            let uplink = async move {
-                while let Some((dst_sa, payload)) = pa_up.recv_packet().await? {
-                    t_up.update();
-                    let _ = utx.send((dst_sa, payload));
-                    wakeup_tx.notify_one();
-                }
-                t_up.set_timeout(policy.timeouts.downlink_only);
-                Ok::<(), V2Error>(())
-            };
-
-            let t_down = timer.clone();
-            let writer = link.writer.clone();
-            let downlink = async move {
-                while let Some((src_sa, payload)) = udp_h.rx.recv().await {
-                    t_down.update();
-                    pa_down.send_packet(src_sa, &payload).await?;
-                }
-                writer.close();
-                Ok::<(), V2Error>(())
-            };
-
-            let outcome = tokio::select! {
-                () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
-                res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
-            };
-            timer.cancel();
-            if outcome.is_err() {
-                link.reader.interrupt();
-                link.writer.interrupt();
-            } else {
-                link.writer.close();
-            }
-            return outcome;
-        }
-
-        // 2. TCP or Mono-Destination UDP inside the virtual smoltcp stack
-        match target.network {
-            Network::Tcp => {
-                let ips = self.resolve_target_ips(&target).await?;
-                let vstream = self
-                    .dial_virtual_tcp_happy_eyeballs(&sess, &ips, target.port, policy.timeouts.handshake)
-                    .await?;
-                relay_stream_and_link(ctx, vstream, link, policy, false).await
-            }
-            Network::Udp => {
-                let ips = self.resolve_target_ips(&target).await?;
-                let default_sa = SocketAddr::new(ips[0], target.port);
+        let main_work = async {
+            // 1. PacketAddr Full-Cone UDP (`sp.packet-addr.v2fly.arpa` / `st.packet-addr.v2fly.arpa`)
+            if let Some(pa_up) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
+                let pa_down = pa_up.clone();
                 let (tx, rx) = oneshot::channel();
                 sess.cmd_tx
                     .send(StackCommand::OpenUdp { reply: tx })
@@ -2288,49 +2371,46 @@ impl OutboundProxy for WireguardOutbound {
 
                 let cancel = CancellationToken::new();
                 let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+                let half_closed = Arc::new(AtomicBool::new(false));
                 let wakeup_tx = Arc::clone(&udp_h.wakeup);
                 let utx = udp_h.tx.clone();
-                let reader = link.reader.clone();
 
                 let t_up = timer.clone();
+                let hc_up = Arc::clone(&half_closed);
                 let uplink = async move {
-                    while let Some(mb) = reader.read_multi_buffer().await? {
+                    while let Some((dst_sa, payload)) = pa_up.recv_packet().await? {
                         t_up.update();
-                        for b in mb {
-                            if b.is_empty() {
-                                continue;
-                            }
-                            let dst_sa = b
-                                .endpoint
-                                .as_ref()
-                                .and_then(Destination::to_socket_addr)
-                                .unwrap_or(default_sa);
-                            let _ = utx.send((dst_sa, b.as_slice().to_vec()));
-                        }
+                        let _ = utx.send((dst_sa, payload));
                         wakeup_tx.notify_one();
                     }
+                    hc_up.store(true, Ordering::Release);
                     t_up.set_timeout(policy.timeouts.downlink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 let t_down = timer.clone();
+                let hc_down = Arc::clone(&half_closed);
                 let writer = link.writer.clone();
                 let downlink = async move {
                     while let Some((src_sa, payload)) = udp_h.rx.recv().await {
                         t_down.update();
-                        let mut ib = IoBuffer::from_slice(&payload);
-                        ib.endpoint = Some(Destination::from_socket_addr(Network::Udp, src_sa));
-                        let mut mb = MultiBuffer::new();
-                        mb.push(ib);
-                        writer.write_multi_buffer(mb).await?;
+                        pa_down.send_packet(src_sa, &payload).await?;
                     }
                     writer.close();
+                    hc_down.store(true, Ordering::Release);
+                    t_down.set_timeout(policy.timeouts.uplink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 let outcome = tokio::select! {
                     () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                    () = cancel.cancelled() => Err(V2Error::Timeout),
+                    () = cancel.cancelled() => {
+                        if half_closed.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(V2Error::Timeout)
+                        }
+                    }
                     res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
                 };
                 timer.cancel();
@@ -2339,12 +2419,118 @@ impl OutboundProxy for WireguardOutbound {
                     link.writer.interrupt();
                 } else {
                     link.writer.close();
+                    link.reader.interrupt();
                 }
-                outcome
+                return outcome;
             }
-            other => Err(V2Error::Unsupported(format!(
-                "WireGuard outbound does not support network `{other:?}`"
-            ))),
+
+            // 2. TCP or Mono-Destination UDP inside the virtual smoltcp stack
+            match target.network {
+                Network::Tcp => {
+                    let ips = self.resolve_target_ips(&target).await?;
+                    let vstream = self
+                        .dial_virtual_tcp_happy_eyeballs(
+                            &sess,
+                            &ips,
+                            target.port,
+                            policy.timeouts.handshake,
+                        )
+                        .await?;
+                    relay_stream_and_link(ctx, vstream, link, policy, false).await
+                }
+                Network::Udp => {
+                    let ips = self.resolve_target_ips(&target).await?;
+                    let default_sa = SocketAddr::new(ips[0], target.port);
+                    let (tx, rx) = oneshot::channel();
+                    sess.cmd_tx
+                        .send(StackCommand::OpenUdp { reply: tx })
+                        .map_err(|_| V2Error::other("WireGuard reactor closed"))?;
+                    sess.wakeup.notify_one();
+                    let mut udp_h = rx
+                        .await
+                        .map_err(|_| V2Error::other("WireGuard OpenUdp canceled"))??;
+
+                    let cancel = CancellationToken::new();
+                    let timer =
+                        ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+                    let half_closed = Arc::new(AtomicBool::new(false));
+                    let wakeup_tx = Arc::clone(&udp_h.wakeup);
+                    let utx = udp_h.tx.clone();
+                    let reader = link.reader.clone();
+
+                    let t_up = timer.clone();
+                    let hc_up = Arc::clone(&half_closed);
+                    let uplink = async move {
+                        while let Some(mb) = reader.read_multi_buffer().await? {
+                            t_up.update();
+                            for b in mb {
+                                if b.is_empty() {
+                                    continue;
+                                }
+                                let dst_sa = b
+                                    .endpoint
+                                    .as_ref()
+                                    .and_then(Destination::to_socket_addr)
+                                    .unwrap_or(default_sa);
+                                let _ = utx.send((dst_sa, b.as_slice().to_vec()));
+                            }
+                            wakeup_tx.notify_one();
+                        }
+                        hc_up.store(true, Ordering::Release);
+                        t_up.set_timeout(policy.timeouts.downlink_only);
+                        Ok::<(), V2Error>(())
+                    };
+
+                    let t_down = timer.clone();
+                    let hc_down = Arc::clone(&half_closed);
+                    let writer = link.writer.clone();
+                    let downlink = async move {
+                        while let Some((src_sa, payload)) = udp_h.rx.recv().await {
+                            t_down.update();
+                            let mut ib = IoBuffer::from_slice(&payload);
+                            ib.endpoint = Some(Destination::from_socket_addr(Network::Udp, src_sa));
+                            let mut mb = MultiBuffer::new();
+                            mb.push(ib);
+                            writer.write_multi_buffer(mb).await?;
+                        }
+                        writer.close();
+                        hc_down.store(true, Ordering::Release);
+                        t_down.set_timeout(policy.timeouts.uplink_only);
+                        Ok::<(), V2Error>(())
+                    };
+
+                    let outcome = tokio::select! {
+                        () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
+                        () = cancel.cancelled() => {
+                            if half_closed.load(Ordering::Acquire) {
+                                Ok(())
+                            } else {
+                                Err(V2Error::Timeout)
+                            }
+                        }
+                        res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
+                    };
+                    timer.cancel();
+                    if outcome.is_err() {
+                        link.reader.interrupt();
+                        link.writer.interrupt();
+                    } else {
+                        link.writer.close();
+                        link.reader.interrupt();
+                    }
+                    outcome
+                }
+                other => Err(V2Error::Unsupported(format!(
+                    "WireGuard outbound does not support network `{other:?}`"
+                ))),
+            }
+        };
+
+        tokio::pin!(redial_srv);
+        tokio::pin!(main_work);
+        tokio::select! {
+            res = &mut main_work => res,
+            () = &mut redial_srv => main_work.await,
         }
     }
 }
@@ -2866,5 +3052,59 @@ mod tests {
 
         server_cancel.cancel();
         root_env.close_all().await;
+    }
+
+    #[test]
+    fn wireguard_allowed_ips_rpf_and_responder_next_session_promotion() {
+        let priv_a = [0x11u8; 32];
+        let priv_b = [0x22u8; 32];
+        let pub_a = *PublicKey::from(&StaticSecret::from(priv_a)).as_bytes();
+        let pub_b = *PublicKey::from(&StaticSecret::from(priv_b)).as_bytes();
+
+        let peer0 = RuntimePeerEntry {
+            tunnel: WgPeerTunnel::new(priv_a, pub_b, None),
+            endpoint: Destination::udp(Address::localhost_v4(), 51820),
+            allowed_ips: vec![AllowedCidr::parse("10.10.0.0/16").unwrap()],
+            persistent_keepalive: None,
+            queued_l3: VecDeque::new(),
+        };
+        let peers = vec![peer0];
+
+        // Unmatched destination IP must return `None` (NEVER fall back to peer 0!).
+        assert_eq!(
+            pick_peer_for_ip(&peers, IpAddr::V4(Ipv4Addr::new(10, 10, 1, 2))),
+            Some(0)
+        );
+        assert_eq!(
+            pick_peer_for_ip(&peers, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+            None
+        );
+        // RPF source filtering
+        assert!(peer_allows_source_ip(
+            &peers[0],
+            IpAddr::V4(Ipv4Addr::new(10, 10, 5, 5))
+        ));
+        assert!(!peer_allows_source_ip(
+            &peers[0],
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+        ));
+
+        // Responder `next_session` must NOT replace `current_session` until initiator sends valid Type 4!
+        let mut init = WgPeerTunnel::new(priv_a, pub_b, None);
+        let mut resp = WgPeerTunnel::new(priv_b, pub_a, None);
+        let m1 = init.format_handshake_initiation().unwrap();
+        let m2 = match resp.decapsulate(&m1).unwrap() {
+            DecapsulatedWgPacket::HandshakeResponseToSend(r) => r,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(resp.current_session.is_none());
+        assert!(resp.next_session.is_some());
+        assert_eq!(init.decapsulate(&m2).unwrap(), DecapsulatedWgPacket::HandshakeCompleted);
+
+        // Once initiator sends its first Type 4 (keepalive), responder promotes `next_session` -> `current_session`!
+        let ka = init.encapsulate_transport(&[]).unwrap();
+        assert_eq!(resp.decapsulate(&ka).unwrap(), DecapsulatedWgPacket::Keepalive);
+        assert!(resp.current_session.is_some());
+        assert!(resp.next_session.is_none());
     }
 }

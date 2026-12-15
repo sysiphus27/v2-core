@@ -4,6 +4,7 @@ use rand::Rng;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use v2ray_common::{V2Error, V2Result};
 use v2ray_core::BoxedTransportStream;
@@ -338,6 +339,44 @@ pub fn build_http_request_header(cfg: &RequestConfig) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Format a UTC Unix timestamp (seconds since 1970-01-01) as RFC 1123 HTTP `Date`
+/// (`"Thu, 01 Jan 1970 00:00:00 GMT"`), matching Go `http.TimeFormat`.
+pub fn format_http_date_unix(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days_since_epoch = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    let dow = DAYS[days_since_epoch.rem_euclid(7) as usize];
+
+    // Howard Hinnant's exact civil_from_days Gregorian calendar conversion
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let mon = MONTHS[(m - 1) as usize];
+
+    format!("{dow}, {d:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
+}
+
+/// Format current UTC wall-clock time as RFC 1123 HTTP `Date`.
+pub fn format_http_date_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format_http_date_unix(secs)
+}
+
 pub fn build_http_response_header(cfg: Option<&ResponseConfig>) -> Vec<u8> {
     let version = cfg
         .and_then(|c| c.version.as_ref())
@@ -368,7 +407,9 @@ pub fn build_http_response_header(cfg: Option<&ResponseConfig>) -> Vec<u8> {
         }
     }
     if !has_date {
-        out.push_str("Date: Mon, 01 Jan 2026 00:00:00 GMT\r\n");
+        out.push_str("Date: ");
+        out.push_str(&format_http_date_now());
+        out.push_str(CRLF);
     }
     out.push_str(CRLF);
     out.into_bytes()
@@ -486,11 +527,11 @@ impl HttpHeaderStream {
             }
         }
 
-        let pending_write_header = if cfg.response.is_some() || cfg.request.is_some() {
-            Some(build_http_response_header(cfg.response.as_ref()))
-        } else {
-            None
-        };
+        // REV-P0-34: Keep server response writing strictly symmetric with client's `cfg.response.is_some()`!
+        let pending_write_header = cfg
+            .response
+            .as_ref()
+            .map(|r| build_http_response_header(Some(r)));
 
         Ok(Box::new(Self {
             inner,
@@ -782,5 +823,80 @@ mod tests {
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"world");
         server_fut.await.unwrap();
+    }
+
+    #[test]
+    fn test_http_rfc1123_utc_date_formatting() {
+        assert_eq!(
+            format_http_date_unix(0),
+            "Thu, 01 Jan 1970 00:00:00 GMT"
+        );
+        // Leap day: 2024-02-29 00:00:00 UTC
+        assert_eq!(
+            format_http_date_unix(1_709_164_800),
+            "Thu, 29 Feb 2024 00:00:00 GMT"
+        );
+        // Year end: 2024-12-31 23:59:59 UTC
+        assert_eq!(
+            format_http_date_unix(1_735_689_599),
+            "Tue, 31 Dec 2024 23:59:59 GMT"
+        );
+
+        let resp_hdr = String::from_utf8(build_http_response_header(None)).unwrap();
+        assert!(resp_hdr.contains("Date: "));
+        assert!(resp_hdr.contains(" GMT\r\n"));
+        assert!(!resp_hdr.contains("Mon, 01 Jan 2026 00:00:00 GMT"));
+    }
+
+    #[tokio::test]
+    async fn test_http_header_symmetric_one_sided_request_or_response_only() {
+        // 1. Request-only (`response: None`) must NOT emit stray HTTP response header bytes!
+        let req_only = pack_any(&HttpHeaderConfig {
+            request: Some(RequestConfig {
+                uri: vec!["/only-req".into()],
+                ..Default::default()
+            }),
+            response: None,
+        });
+        let (c1, s1) = tokio::io::duplex(8192);
+        let mut cli1 = wrap_stream_header_client(Box::new(c1), &req_only).unwrap();
+        let req_only_s = req_only.clone();
+        let srv1_task = tokio::spawn(async move {
+            let mut srv1 = wrap_stream_header_server(Box::new(s1), &req_only_s)
+                .await
+                .unwrap();
+            let mut b = [0u8; 4];
+            srv1.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+            srv1.write_all(b"pong").await.unwrap();
+        });
+        cli1.write_all(b"ping").await.unwrap();
+        let mut r1 = [0u8; 4];
+        cli1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"pong");
+        srv1_task.await.unwrap();
+
+        // 2. Response-only (`request: None`) must NOT expect request header on server!
+        let resp_only = pack_any(&HttpHeaderConfig {
+            request: None,
+            response: Some(ResponseConfig::default()),
+        });
+        let (c2, s2) = tokio::io::duplex(8192);
+        let mut cli2 = wrap_stream_header_client(Box::new(c2), &resp_only).unwrap();
+        let resp_only_s = resp_only.clone();
+        let srv2_task = tokio::spawn(async move {
+            let mut srv2 = wrap_stream_header_server(Box::new(s2), &resp_only_s)
+                .await
+                .unwrap();
+            let mut b = [0u8; 4];
+            srv2.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"data");
+            srv2.write_all(b"ack!").await.unwrap();
+        });
+        cli2.write_all(b"data").await.unwrap();
+        let mut r2 = [0u8; 4];
+        cli2.read_exact(&mut r2).await.unwrap();
+        assert_eq!(&r2, b"ack!");
+        srv2_task.await.unwrap();
     }
 }

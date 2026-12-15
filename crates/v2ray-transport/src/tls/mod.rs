@@ -4,8 +4,6 @@ use aes_gcm::{AeadInPlace, Aes128Gcm, Aes256Gcm};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::ChaCha20;
 use chacha20poly1305::ChaCha20Poly1305;
 use dashmap::DashMap;
 use der::asn1::Ia5String;
@@ -30,6 +28,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use spki::SubjectPublicKeyInfoOwned;
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -345,6 +344,68 @@ impl rustls::quic::HeaderProtectionKey for PureAes256HpKey {
     }
 }
 
+/// RFC 8439 Section 2.3 pure-Rust single-block ChaCha20 function (panic-free for ALL `0..=u32::MAX`
+/// counters, avoiding `cipher::StreamCipherSeek`'s `u32::MAX` sentinel overflow on RFC 9001 HP).
+fn rfc8439_chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    #[inline]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+
+    let mut state = [0u32; 16];
+    state[0] = 0x6170_7865;
+    state[1] = 0x3320_646e;
+    state[2] = 0x7962_2d32;
+    state[3] = 0x6b20_6574;
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes([
+            key[4 * i],
+            key[4 * i + 1],
+            key[4 * i + 2],
+            key[4 * i + 3],
+        ]);
+    }
+    state[12] = counter;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes([
+            nonce[4 * i],
+            nonce[4 * i + 1],
+            nonce[4 * i + 2],
+            nonce[4 * i + 3],
+        ]);
+    }
+
+    let mut working = state;
+    for _ in 0..10 {
+        qr(&mut working, 0, 4, 8, 12);
+        qr(&mut working, 1, 5, 9, 13);
+        qr(&mut working, 2, 6, 10, 14);
+        qr(&mut working, 3, 7, 11, 15);
+        qr(&mut working, 0, 5, 10, 15);
+        qr(&mut working, 1, 6, 11, 12);
+        qr(&mut working, 2, 7, 8, 13);
+        qr(&mut working, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = working[i].wrapping_add(state[i]).to_le_bytes();
+        out[4 * i..4 * i + 4].copy_from_slice(&word);
+    }
+    out
+}
+
 struct PureChaCha20HpKey([u8; 32]);
 
 impl PureChaCha20HpKey {
@@ -354,11 +415,8 @@ impl PureChaCha20HpKey {
         }
         let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
         let nonce: [u8; 12] = sample[4..16].try_into().unwrap();
-        let mut cipher = ChaCha20::new((&self.0).into(), (&nonce).into());
-        cipher.seek(u64::from(counter) * 64);
-        let mut mask = [0u8; 5];
-        cipher.apply_keystream(&mut mask);
-        Ok(mask)
+        let block = rfc8439_chacha20_block(&self.0, counter, &nonce);
+        Ok([block[0], block[1], block[2], block[3], block[4]])
     }
 }
 
@@ -488,6 +546,13 @@ pub fn rustcrypto_provider() -> Arc<CryptoProvider> {
             .collect();
         Arc::new(base)
     }))
+}
+
+/// Canonical alias for [`rustcrypto_provider`] exported for downstream crates (`v2ray-proxy`, `v2ray-app-dns`).
+/// Provides 100% pure-Rust TLS 1.2/1.3 and RFC 9001 QUIC (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)
+/// crypto with panic-free `decrypt_in_place_detached`.
+pub fn pure_rust_crypto_provider() -> Arc<CryptoProvider> {
+    rustcrypto_provider()
 }
 
 struct CipherSuiteCommonClone;
@@ -853,9 +918,64 @@ fn parse_p256_signing_key(raw: &[u8]) -> V2Result<P256SigningKey> {
     ))
 }
 
+const MAX_DYNAMIC_ISSUED_CERTS: usize = 4096;
+const MAX_CACHED_TLS_CONFIGS: usize = 256;
+
+/// Extract lowercase DNS names (SAN dNSName entries, falling back to Subject CN) from a DER X.509 certificate.
+fn extract_leaf_cert_dns_names(cert_der: &[u8]) -> Vec<String> {
+    let Ok(parsed) = X509Certificate::from_der(cert_der) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+
+    // 1. Subject Alternative Name (`2.5.29.17`) dNSName entries
+    if let Ok(san_oid) = der::oid::ObjectIdentifier::new("2.5.29.17") {
+        if let Some(exts) = &parsed.tbs_certificate.extensions {
+            for ext in exts {
+                if ext.extn_id == san_oid {
+                    if let Ok(san) = SubjectAltName::from_der(ext.extn_value.as_bytes()) {
+                        for gn in san.0 {
+                            if let GeneralName::DnsName(ia5) = gn {
+                                let normalized =
+                                    ia5.as_str().trim().trim_end_matches('.').to_ascii_lowercase();
+                                if !normalized.is_empty() {
+                                    names.push(normalized);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Subject CommonName (`2.5.4.3`) fallback when SAN has no DNS names (matching Go `BuildNameToCertificate`)
+    if names.is_empty() {
+        if let Ok(cn_oid) = der::oid::ObjectIdentifier::new("2.5.4.3") {
+            for rdn in &parsed.tbs_certificate.subject.0 {
+                for atv in rdn.0.iter() {
+                    if atv.oid == cn_oid {
+                        if let Ok(cn) = std::str::from_utf8(atv.value.value()) {
+                            let normalized =
+                                cn.trim().trim_end_matches('.').to_ascii_lowercase();
+                            if !normalized.is_empty() {
+                                names.push(normalized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    names
+}
+
 #[derive(Clone)]
 struct ServerCertResolver {
     static_default: Option<Arc<CertifiedKey>>,
+    static_exact: HashMap<String, Arc<CertifiedKey>>,
+    static_wildcards: HashMap<String, Arc<CertifiedKey>>,
     ca_issuers: Arc<Vec<ParsedCaIssuer>>,
     issued_cache: Arc<DashMap<String, Arc<CertifiedKey>>>,
     provider: Arc<CryptoProvider>,
@@ -865,27 +985,69 @@ impl std::fmt::Debug for ServerCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerCertResolver")
             .field("has_static_default", &self.static_default.is_some())
+            .field("static_exact_len", &self.static_exact.len())
+            .field("static_wildcards_len", &self.static_wildcards.len())
             .field("ca_issuers_len", &self.ca_issuers.len())
+            .field("issued_cache_len", &self.issued_cache.len())
             .finish()
+    }
+}
+
+impl ServerCertResolver {
+    fn lookup_static(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
+        if let Some(exact) = self.static_exact.get(normalized_sni) {
+            return Some(Arc::clone(exact));
+        }
+        if let Some((_, parent)) = normalized_sni.split_once('.') {
+            let wildcard_key = format!("*.{parent}");
+            if let Some(wc) = self.static_wildcards.get(&wildcard_key) {
+                return Some(Arc::clone(wc));
+            }
+        }
+        None
+    }
+
+    fn issue_or_cached(&self, domain: &str) -> Option<Arc<CertifiedKey>> {
+        if let Some(cached) = self.issued_cache.get(domain) {
+            return Some(Arc::clone(cached.value()));
+        }
+        for issuer in self.ca_issuers.iter() {
+            if let Ok(ck) = issuer.issue_for_domain(domain, &self.provider) {
+                if self.issued_cache.len() < MAX_DYNAMIC_ISSUED_CERTS {
+                    self.issued_cache
+                        .insert(domain.to_owned(), Arc::clone(&ck));
+                }
+                return Some(ck);
+            }
+        }
+        None
     }
 }
 
 impl ResolvesServerCert for ServerCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let sni = client_hello.server_name().unwrap_or("");
-        if !self.ca_issuers.is_empty() {
-            let domain = if sni.is_empty() { "localhost" } else { sni };
-            if let Some(cached) = self.issued_cache.get(domain) {
-                return Some(Arc::clone(cached.value()));
+        let sni = client_hello
+            .server_name()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+
+        if !sni.is_empty() {
+            if let Some(static_ck) = self.lookup_static(&sni) {
+                return Some(static_ck);
             }
-            for issuer in self.ca_issuers.iter() {
-                if let Ok(ck) = issuer.issue_for_domain(domain, &self.provider) {
-                    self.issued_cache
-                        .insert(domain.to_owned(), Arc::clone(&ck));
-                    return Some(ck);
+            if !self.ca_issuers.is_empty() {
+                if let Some(issued) = self.issue_or_cached(&sni) {
+                    return Some(issued);
                 }
             }
+        } else if self.static_default.is_none() && !self.ca_issuers.is_empty() {
+            if let Some(issued) = self.issue_or_cached("localhost") {
+                return Some(issued);
+            }
         }
+
         self.static_default.clone()
     }
 }
@@ -1092,21 +1254,38 @@ pub fn build_rustls_server_config(
     };
 
     let mut static_default: Option<Arc<CertifiedKey>> = None;
+    let mut static_exact: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
+    let mut static_wildcards: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
     let mut ca_issuers: Vec<ParsedCaIssuer> = Vec::new();
 
     for entry in &cfg.certificate {
         let usage = CertUsage::try_from(entry.usage).unwrap_or(CertUsage::Encipherment);
         match usage {
             CertUsage::Encipherment => {
-                if !entry.certificate.is_empty() && !entry.key.is_empty() && static_default.is_none()
-                {
+                if !entry.certificate.is_empty() && !entry.key.is_empty() {
                     let certs = parse_certs_pem_or_der(&entry.certificate)?;
                     let key_der = parse_private_key_pem_or_der(&entry.key)?;
                     let signing_key = provider
                         .key_provider
                         .load_private_key(key_der)
                         .map_err(|e| V2Error::crypto(format!("invalid TLS private key: {e}")))?;
-                    static_default = Some(Arc::new(CertifiedKey::new(certs, signing_key)));
+                    let leaf_names = certs
+                        .first()
+                        .map(|c| extract_leaf_cert_dns_names(c.as_ref()))
+                        .unwrap_or_default();
+                    let ck = Arc::new(CertifiedKey::new(certs, signing_key));
+                    if static_default.is_none() {
+                        static_default = Some(Arc::clone(&ck));
+                    }
+                    for name in leaf_names {
+                        if name.starts_with("*.") {
+                            static_wildcards
+                                .entry(name)
+                                .or_insert_with(|| Arc::clone(&ck));
+                        } else {
+                            static_exact.entry(name).or_insert_with(|| Arc::clone(&ck));
+                        }
+                    }
                 }
             }
             CertUsage::AuthorityIssue => {
@@ -1139,6 +1318,8 @@ pub fn build_rustls_server_config(
 
     let resolver = Arc::new(ServerCertResolver {
         static_default,
+        static_exact,
+        static_wildcards,
         ca_issuers: Arc::new(ca_issuers),
         issued_cache: Arc::new(DashMap::new()),
         provider,
@@ -1169,7 +1350,10 @@ pub fn make_server_name(sni_opt: Option<&str>) -> V2Result<ServerName<'static>> 
 // 5. `TlsSecurityEngine` (`SecurityEngine` implementation)
 // ============================================================================
 
-pub struct TlsSecurityEngine;
+pub struct TlsSecurityEngine {
+    server_cfg_cache: DashMap<[u8; 32], Arc<ServerConfig>>,
+    client_cfg_cache: DashMap<([u8; 32], bool), Arc<ClientConfig>>,
+}
 
 impl Default for TlsSecurityEngine {
     fn default() -> Self {
@@ -1178,8 +1362,46 @@ impl Default for TlsSecurityEngine {
 }
 
 impl TlsSecurityEngine {
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            server_cfg_cache: DashMap::new(),
+            client_cfg_cache: DashMap::new(),
+        }
+    }
+
+    fn get_or_build_server_config(&self, security_settings: &Any) -> V2Result<Arc<ServerConfig>> {
+        let key: [u8; 32] = Sha256::digest(&security_settings.value).into();
+        if let Some(cached) = self.server_cfg_cache.get(&key) {
+            return Ok(Arc::clone(cached.value()));
+        }
+        let tls_cfg = unpack_any::<TlsConfig>(security_settings)?;
+        let built = Arc::new(build_rustls_server_config(&tls_cfg, None)?);
+        if self.server_cfg_cache.len() < MAX_CACHED_TLS_CONFIGS {
+            self.server_cfg_cache.insert(key, Arc::clone(&built));
+        }
+        Ok(built)
+    }
+
+    fn get_or_build_client_config(
+        &self,
+        security_settings: &Any,
+        tls_cfg: &TlsConfig,
+        enable_sni: bool,
+    ) -> V2Result<Arc<ClientConfig>> {
+        let key: [u8; 32] = Sha256::digest(&security_settings.value).into();
+        if let Some(cached) = self.client_cfg_cache.get(&(key, enable_sni)) {
+            return Ok(Arc::clone(cached.value()));
+        }
+        let mut rustls_cfg = build_rustls_client_config(tls_cfg, None)?;
+        if !enable_sni {
+            rustls_cfg.enable_sni = false;
+        }
+        let built = Arc::new(rustls_cfg);
+        if self.client_cfg_cache.len() < MAX_CACHED_TLS_CONFIGS {
+            self.client_cfg_cache
+                .insert((key, enable_sni), Arc::clone(&built));
+        }
+        Ok(built)
     }
 }
 
@@ -1204,14 +1426,12 @@ impl SecurityEngine for TlsSecurityEngine {
             unpack_any::<TlsConfig>(security_settings)?
         };
 
-        let mut rustls_cfg = build_rustls_client_config(&tls_cfg, None)?;
         let effective_sni = resolve_effective_server_name(&tls_cfg, server_name_fallback);
-        if effective_sni.is_none() {
-            rustls_cfg.enable_sni = false;
-        }
+        let enable_sni = effective_sni.is_some();
+        let rustls_cfg = self.get_or_build_client_config(security_settings, &tls_cfg, enable_sni)?;
         let server_name = make_server_name(effective_sni.as_deref())?;
 
-        let connector = TlsConnector::from(Arc::new(rustls_cfg));
+        let connector = TlsConnector::from(rustls_cfg);
         let tls_stream = connector
             .connect(server_name, conn)
             .await
@@ -1246,9 +1466,8 @@ impl SecurityEngine for TlsSecurityEngine {
         _env: &TransportEnv,
         _instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
-        let tls_cfg = unpack_any::<TlsConfig>(security_settings)?;
-        let server_cfg = build_rustls_server_config(&tls_cfg, None)?;
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let server_cfg = self.get_or_build_server_config(security_settings)?;
+        let acceptor = TlsAcceptor::from(server_cfg);
 
         let tls_stream = acceptor
             .accept(conn)
@@ -1483,5 +1702,212 @@ mod tests {
             .await;
         assert!(bad_res.is_err());
         let _ = s3_task.await;
+    }
+
+    #[test]
+    fn test_pure_rust_quic_crypto_all_three_suites_no_panic() {
+        let provider = pure_rust_crypto_provider();
+        let target_suites = [
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ];
+
+        for suite_id in target_suites {
+            let t13 = provider
+                .cipher_suites
+                .iter()
+                .find_map(|cs| match cs {
+                    SupportedCipherSuite::Tls13(s) if s.common.suite == suite_id => Some(s),
+                    _ => None,
+                })
+                .expect("TLS 1.3 cipher suite present");
+            let alg = t13.quic.expect("pure-Rust QUIC alg present");
+            let (pk, hp): (
+                Box<dyn rustls::quic::PacketKey>,
+                Box<dyn rustls::quic::HeaderProtectionKey>,
+            ) = if alg.aead_key_len() == 16 {
+                let keys = rustls::quic::Suite {
+                    suite: t13,
+                    quic: alg,
+                }
+                .keys(b"12345678", rustls::Side::Client, rustls::quic::Version::V1);
+                (keys.local.packet, keys.local.header)
+            } else {
+                let key = RustlsAeadKey::from([0x33u8; 32]);
+                let hp_key = RustlsAeadKey::from([0x44u8; 32]);
+                (
+                    alg.packet_key(key, RustlsIv::new([0x55u8; 12])),
+                    alg.header_protection_key(hp_key),
+                )
+            };
+
+            let header = b"quic-hdr";
+            let mut buf = b"hello-quic-payload!".to_vec();
+            let tag = pk.encrypt_in_place(42, header, &mut buf).unwrap();
+            buf.extend_from_slice(tag.as_ref());
+
+            let plain = pk.decrypt_in_place(42, header, &mut buf).unwrap();
+            assert_eq!(plain, b"hello-quic-payload!");
+
+            // Tampered ciphertext must return Err without panic
+            let mut bad = buf.clone();
+            bad[0] ^= 0xff;
+            assert!(pk.decrypt_in_place(42, header, &mut bad).is_err());
+
+            // Short buffer (< 16B tag) must return Err without panic
+            let mut short = vec![0u8; 5];
+            assert!(pk.decrypt_in_place(42, header, &mut short).is_err());
+
+            // Header protection encrypt/decrypt roundtrip (including counter = 0xFFFF_FFFF)
+            let sample = [0xFFu8; 16];
+            let mut first = 0x41u8; // short header, 2-byte pn_len
+            let mut pn = [0x12u8, 0x34u8];
+            hp.encrypt_in_place(&sample, &mut first, &mut pn).unwrap();
+            hp.decrypt_in_place(&sample, &mut first, &mut pn).unwrap();
+            assert_eq!(first, 0x41u8);
+            assert_eq!(pn, [0x12u8, 0x34u8]);
+        }
+
+        // Verify RFC 8439 Section 2.3.2 official ChaCha20 block test vector!
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let nonce = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+        let blk = rfc8439_chacha20_block(&key, 1, &nonce);
+        assert_eq!(
+            &blk[0..8],
+            &[0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tls_multi_cert_sni_selection_and_server_config_cache() {
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        // Build 3 distinct static certificates: default/alpha, wildcard *.beta, and gamma
+        let (alpha_der, alpha_key) =
+            generate_self_signed_p256_cert(&["alpha.example.test".into()], false).unwrap();
+        let (beta_der, beta_key) =
+            generate_self_signed_p256_cert(&["*.beta.example.test".into()], false).unwrap();
+        let (gamma_der, gamma_key) =
+            generate_self_signed_p256_cert(&["gamma.example.test".into()], false).unwrap();
+
+        let multi_srv_any = pack_any(&TlsConfig {
+            certificate: vec![
+                ProtoCertificate {
+                    certificate: alpha_der.clone(),
+                    key: alpha_key,
+                    usage: CertUsage::Encipherment as i32,
+                    ..Default::default()
+                },
+                ProtoCertificate {
+                    certificate: beta_der.clone(),
+                    key: beta_key,
+                    usage: CertUsage::Encipherment as i32,
+                    ..Default::default()
+                },
+                ProtoCertificate {
+                    certificate: gamma_der.clone(),
+                    key: gamma_key,
+                    usage: CertUsage::Encipherment as i32,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let srv_engine = Arc::new(TlsSecurityEngine::new());
+        let client_engine = Arc::new(TlsSecurityEngine::new());
+
+        for (sni, expected_leaf) in [
+            ("alpha.example.test", &alpha_der),
+            ("api.beta.example.test", &beta_der),
+            ("gamma.example.test", &gamma_der),
+            ("unmatched.other.test", &alpha_der), // default fallback -> first cert
+        ] {
+            let (c_raw, s_raw) = tokio::io::duplex(16384);
+            let se = Arc::clone(&srv_engine);
+            let sa = multi_srv_any.clone();
+            let env_s = env.clone();
+            let h_s = inst.handle();
+            let s_task = tokio::spawn(async move {
+                se.wrap_server(Box::new(s_raw), ConnectionMeta::default(), &sa, &env_s, &h_s)
+                    .await
+                    .unwrap()
+            });
+            let c_any = pack_any(&TlsConfig {
+                server_name: sni.into(),
+                allow_insecure: true,
+                disable_system_root: true,
+                ..Default::default()
+            });
+            let (_c_stream, c_meta) = client_engine
+                .wrap_client(
+                    Box::new(c_raw),
+                    ConnectionMeta::default(),
+                    &c_any,
+                    None,
+                    &env,
+                    &inst.handle(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(c_meta.peer_cert_chain_der[0].as_ref(), expected_leaf.as_slice());
+            let _ = s_task.await.unwrap();
+        }
+
+        // Verify cached ServerConfig preserves `issued_cache` across multiple connections!
+        let (ca_der, ca_key) =
+            generate_self_signed_p256_cert(&["Cache Test CA".into()], true).unwrap();
+        let ca_srv_any = pack_any(&TlsConfig {
+            certificate: vec![ProtoCertificate {
+                certificate: ca_der,
+                key: ca_key,
+                usage: CertUsage::AuthorityIssue as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut issued_leaves = Vec::new();
+        for _ in 0..2 {
+            let (c_raw, s_raw) = tokio::io::duplex(16384);
+            let se = Arc::clone(&srv_engine);
+            let sa = ca_srv_any.clone();
+            let env_s = env.clone();
+            let h_s = inst.handle();
+            let s_task = tokio::spawn(async move {
+                se.wrap_server(Box::new(s_raw), ConnectionMeta::default(), &sa, &env_s, &h_s)
+                    .await
+                    .unwrap()
+            });
+            let c_any = pack_any(&TlsConfig {
+                server_name: "cached.sni.test".into(),
+                allow_insecure: true,
+                disable_system_root: true,
+                ..Default::default()
+            });
+            let (_c_stream, c_meta) = client_engine
+                .wrap_client(
+                    Box::new(c_raw),
+                    ConnectionMeta::default(),
+                    &c_any,
+                    None,
+                    &env,
+                    &inst.handle(),
+                )
+                .await
+                .unwrap();
+            issued_leaves.push(c_meta.peer_cert_chain_der[0].to_vec());
+            let _ = s_task.await.unwrap();
+        }
+        // Same dynamically issued leaf cert DER returned on 2nd connection -> proves cache hit!
+        assert_eq!(issued_leaves[0], issued_leaves[1]);
     }
 }

@@ -14,15 +14,11 @@ use crate::common::{
     relay_stream_and_link, try_read_first_payload, InboundUdpRelay, PacketAddrLinkAdapter,
     RoundRobinPicker, FIRST_PAYLOAD_TIMEOUT,
 };
-use aes_gcm::aead::{AeadInPlace, KeyInit as _};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest as _};
-use bytes::BytesMut;
 use dashmap::DashMap;
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac as _};
+use parking_lot::Mutex;
 use prost_types::Any;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{
@@ -30,23 +26,8 @@ use quinn::{
     TokioRuntime, UdpPoller,
 };
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
-use quinn_proto::crypto::{
-    self as qcrypto, AeadKey as QuinnAeadKey, CryptoError, ExportKeyingMaterialError,
-    HandshakeTokenKey, HeaderKey, HmacKey, KeyPair, Keys, UnsupportedVersion,
-};
-use quinn_proto::transport_parameters::TransportParameters;
-use quinn_proto::{
-    ClientConfig as QuinnClientConfig, ConnectError, ConnectionId,
-    EndpointConfig as QuinnEndpointConfig, RttEstimator, ServerConfig as QuinnServerConfig, Side,
-    TransportConfig as QuinnTransportConfig, TransportError, TransportErrorCode, VarInt,
-};
+use quinn_proto::{RttEstimator, TransportConfig as QuinnTransportConfig, VarInt};
 use rand::{Rng, RngCore};
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::quic::{
-    Connection as RustlsQuicConn, HeaderProtectionKey, KeyChange, PacketKey as RustlsPacketKey,
-    Secrets, Suite as RustlsQuicSuite, Version as RustlsQuicVersion,
-};
-use sha2::Sha256;
 use std::any::Any as StdAny;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
@@ -57,7 +38,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     ActivityTimer, Address, ConnectionMeta, Destination, InboundSessionInfo, IoBuffer, Link,
@@ -982,6 +963,10 @@ impl Hy2UdpDefragmenter {
         if msg.frag_count == 1 {
             return Some((msg.session_id, msg.addr, msg.data));
         }
+        // Per Hysteria2 spec, fragmented packets (`frag_count > 1`) MUST carry a non-zero `pkt_id`.
+        if msg.pkt_id == 0 {
+            return None;
+        }
 
         let now = Instant::now();
         let key = (msg.session_id, msg.pkt_id);
@@ -991,14 +976,29 @@ impl Hy2UdpDefragmenter {
                 || now.saturating_duration_since(existing.created_at) > self.ttl
             {
                 self.entries.remove(&key);
+                self.order.retain(|k| *k != key);
             }
         }
 
         if !self.entries.contains_key(&key) {
-            while self.order.len() >= self.max_entries {
-                if let Some(old_k) = self.order.pop_front() {
-                    self.entries.remove(&old_k);
+            // Prune any stale or expired entries at the front of `order` first (`REV-P2-08`).
+            while let Some(front_k) = self.order.front().copied() {
+                match self.entries.get(&front_k) {
+                    None => {
+                        self.order.pop_front();
+                    }
+                    Some(p) if now.saturating_duration_since(p.created_at) > self.ttl => {
+                        self.order.pop_front();
+                        self.entries.remove(&front_k);
+                    }
+                    Some(_) => break,
                 }
+            }
+            while self.entries.len() >= self.max_entries {
+                let Some(old_k) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&old_k);
             }
             self.order.push_back(key);
             self.entries.insert(
@@ -1028,6 +1028,7 @@ impl Hy2UdpDefragmenter {
         }
 
         let finished = self.entries.remove(&key)?;
+        self.order.retain(|k| *k != key);
         let total_len: usize = finished
             .frags
             .iter()
@@ -1042,7 +1043,7 @@ impl Hy2UdpDefragmenter {
 }
 
 // ============================================================================
-// 5. Minimal Pure-Rust HTTP/3 + QPACK (RFC 9114 & RFC 9204 + Huffman) for `/authenticate`
+// 5. Minimal Pure-Rust HTTP/3 + QPACK (RFC 9114 & RFC 9204 + Huffman) for `/auth`
 // ============================================================================
 
 const H3_STREAM_TYPE_CONTROL: u64 = 0x00;
@@ -1050,8 +1051,6 @@ const H3_FRAME_HEADERS: u64 = 0x01;
 const H3_FRAME_SETTINGS: u64 = 0x04;
 const H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const H3_SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
-const H3_SETTINGS_H3_DATAGRAM_RFC: u64 = 0x33;
-const H3_SETTINGS_H3_DATAGRAM_DRAFT: u64 = 0xffd277;
 
 const HUFF_CODES: [u32; 256] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8,
@@ -1323,19 +1322,18 @@ pub fn decode_qpack_header_block(block: &[u8]) -> V2Result<Vec<(String, String)>
 }
 
 /// Encode HTTP/3 control stream bytes: `[stream_type=0x00][SETTINGS frame=0x04]` advertising
-/// QPACK capacity `0` and RFC 9221 + draft H3_DATAGRAM support.
-pub fn encode_h3_control_settings(enable_datagram: bool) -> V2Result<Vec<u8>> {
-    let mut settings_payload = Vec::with_capacity(24);
+/// QPACK capacity `0`.
+///
+/// NOTE: Intentionally omits RFC 9297 `SETTINGS_H3_DATAGRAM (0x33)`: Hysteria2 carries UDP inside
+/// raw QUIC RFC 9221 datagrams (negotiated via QUIC `max_datagram_frame_size`), NOT HTTP/3
+/// quarter-stream-ID datagrams. Advertising `0x33=1` causes `apernet/quic-go/http3` to spawn
+/// `receiveDatagrams()` and hijack raw Hysteria2 UDP datagrams!
+pub fn encode_h3_control_settings(_enable_datagram: bool) -> V2Result<Vec<u8>> {
+    let mut settings_payload = Vec::with_capacity(16);
     encode_varint(&mut settings_payload, H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY)?;
     encode_varint(&mut settings_payload, 0)?;
     encode_varint(&mut settings_payload, H3_SETTINGS_QPACK_BLOCKED_STREAMS)?;
     encode_varint(&mut settings_payload, 0)?;
-    if enable_datagram {
-        encode_varint(&mut settings_payload, H3_SETTINGS_H3_DATAGRAM_RFC)?;
-        encode_varint(&mut settings_payload, 1)?;
-        encode_varint(&mut settings_payload, H3_SETTINGS_H3_DATAGRAM_DRAFT)?;
-        encode_varint(&mut settings_payload, 1)?;
-    }
 
     let mut out = Vec::with_capacity(4 + settings_payload.len());
     encode_varint(&mut out, H3_STREAM_TYPE_CONTROL)?;
@@ -1359,14 +1357,14 @@ pub struct H3AuthResponse {
     pub cc_rx_bps: Option<u64>,
 }
 
-/// Encode HTTP/3 `POST https://hysteria/authenticate` `HEADERS` frame (`0x01`).
+/// Encode HTTP/3 `POST https://hysteria/auth` `HEADERS` frame (`0x01`).
 pub fn encode_h3_auth_request(req: &H3AuthRequest) -> V2Result<Vec<u8>> {
     let mut qpack = Vec::with_capacity(192);
     qpack.extend_from_slice(&[0x00, 0x00]); // Required Insert Count = 0, Delta Base = 0
     qpack.push(0xc0 | 20); // :method = POST (static idx 20)
     qpack.push(0xc0 | 23); // :scheme = https (static idx 23)
     qpack_encode_literal_with_static_name(&mut qpack, 0, "hysteria"); // :authority = hysteria
-    qpack_encode_literal_with_static_name(&mut qpack, 1, "/authenticate"); // :path = /authenticate
+    qpack_encode_literal_with_static_name(&mut qpack, 1, "/auth"); // :path = /auth
     qpack_encode_literal_field(&mut qpack, "hysteria-auth", &req.auth);
     qpack_encode_literal_field(&mut qpack, "hysteria-cc-rx", &req.cc_rx_bps.to_string());
     let pad = String::from_utf8(generate_random_padding(64)).expect("ASCII padding");
@@ -1379,7 +1377,7 @@ pub fn encode_h3_auth_request(req: &H3AuthRequest) -> V2Result<Vec<u8>> {
     Ok(frame)
 }
 
-/// Encode HTTP/3 `/authenticate` `HEADERS` response frame (`:status = 233` on success, `404` on failure).
+/// Encode HTTP/3 `/auth` `HEADERS` response frame (`:status = 233` on success, `404` on failure).
 pub fn encode_h3_auth_response(resp: &H3AuthResponse) -> V2Result<Vec<u8>> {
     let mut qpack = Vec::with_capacity(192);
     qpack.extend_from_slice(&[0x00, 0x00]);
@@ -1409,8 +1407,15 @@ pub fn encode_h3_auth_response(resp: &H3AuthResponse) -> V2Result<Vec<u8>> {
 pub async fn read_h3_headers_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> V2Result<Vec<(String, String)>> {
+    let first_frame_type = read_varint(reader).await?;
+    read_h3_headers_frame_after_type(first_frame_type, reader).await
+}
+
+async fn read_h3_headers_frame_after_type<R: AsyncRead + Unpin>(
+    mut frame_type: u64,
+    reader: &mut R,
+) -> V2Result<Vec<(String, String)>> {
     loop {
-        let frame_type = read_varint(reader).await?;
         let frame_len = read_varint(reader).await?;
         let frame_len = usize::try_from(frame_len)
             .ok()
@@ -1424,6 +1429,7 @@ pub async fn read_h3_headers_frame<R: AsyncRead + Unpin>(
             return decode_qpack_header_block(&payload);
         }
         // RFC 9114 §7.2.8: skip grease / unknown frames before HEADERS
+        frame_type = read_varint(reader).await?;
     }
 }
 
@@ -1441,7 +1447,7 @@ pub fn parse_h3_auth_request_headers(headers: &[(String, String)]) -> V2Result<H
             _ => {}
         }
     }
-    if method != "POST" || path != "/authenticate" {
+    if method != "POST" || path != "/auth" {
         return Err(V2Error::protocol(format!(
             "unexpected HTTP/3 request `{method} {path}`"
         )));
@@ -1479,497 +1485,11 @@ pub fn parse_h3_auth_response_headers(headers: &[(String, String)]) -> V2Result<
 }
 
 // ============================================================================
-// 6. Pure-Rust `quinn_proto::crypto` Bridge (`rustls::quic` + `rustcrypto_provider`)
+// 6. Pure-Rust QUIC Crypto Bridge (Shared via `v2ray_transport::quic`, `DEV-12`)
 // ============================================================================
-
-const RETRY_INTEGRITY_KEY_DRAFT: [u8; 16] = [
-    0xcc, 0xce, 0x18, 0x7e, 0xd0, 0x9a, 0x09, 0xd0, 0x57, 0x28, 0x15, 0x5a, 0x6c, 0xb9, 0x6b, 0xe1,
-];
-const RETRY_INTEGRITY_NONCE_DRAFT: [u8; 12] = [
-    0xe5, 0x49, 0x30, 0xf9, 0x7f, 0x21, 0x36, 0xf0, 0x53, 0x0a, 0x8c, 0x1c,
-];
-const RETRY_INTEGRITY_KEY_V1: [u8; 16] = [
-    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
-];
-const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
-    0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
-];
-
-struct Hy2HmacKey([u8; 64]);
-
-impl Hy2HmacKey {
-    fn random() -> Self {
-        let mut key = [0u8; 64];
-        rand::thread_rng().fill_bytes(&mut key);
-        Self(key)
-    }
-}
-
-impl HmacKey for Hy2HmacKey {
-    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
-        let mut mac =
-            <Hmac<Sha256> as hmac::Mac>::new_from_slice(&self.0).expect("64B HMAC key");
-        mac.update(data);
-        let tag = mac.finalize().into_bytes();
-        signature_out.copy_from_slice(&tag[..signature_out.len()]);
-    }
-
-    fn signature_len(&self) -> usize {
-        32
-    }
-
-    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-        let mut mac =
-            <Hmac<Sha256> as hmac::Mac>::new_from_slice(&self.0).expect("64B HMAC key");
-        mac.update(data);
-        mac.verify_slice(signature).map_err(|_| CryptoError)
-    }
-}
-
-struct Hy2TokenAead(Aes256Gcm);
-
-impl QuinnAeadKey for Hy2TokenAead {
-    fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), CryptoError> {
-        let zero_nonce = Nonce::from_slice(&[0u8; 12]);
-        self.0
-            .encrypt_in_place(zero_nonce, additional_data, data)
-            .map_err(|_| CryptoError)
-    }
-
-    fn open<'a>(
-        &self,
-        data: &'a mut [u8],
-        additional_data: &[u8],
-    ) -> Result<&'a mut [u8], CryptoError> {
-        if data.len() < 16 {
-            return Err(CryptoError);
-        }
-        let zero_nonce = Nonce::from_slice(&[0u8; 12]);
-        let ct_len = data.len() - 16;
-        let (ct, tag) = data.split_at_mut(ct_len);
-        self.0
-            .decrypt_in_place_detached(zero_nonce, additional_data, ct, (&*tag).into())
-            .map_err(|_| CryptoError)?;
-        Ok(&mut data[..ct_len])
-    }
-}
-
-struct Hy2HandshakeTokenKey([u8; 64]);
-
-impl Hy2HandshakeTokenKey {
-    fn random() -> Self {
-        let mut seed = [0u8; 64];
-        rand::thread_rng().fill_bytes(&mut seed);
-        Self(seed)
-    }
-}
-
-impl HandshakeTokenKey for Hy2HandshakeTokenKey {
-    fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn QuinnAeadKey> {
-        let (_, hk) = Hkdf::<Sha256>::extract(Some(&self.0), random_bytes);
-        let mut key = [0u8; 32];
-        hk.expand(b"hy2-quinn-token", &mut key).expect("32B expand");
-        Box::new(Hy2TokenAead(Aes256Gcm::new((&key).into())))
-    }
-}
-
-struct Hy2HeaderKey(Box<dyn HeaderProtectionKey>);
-
-impl HeaderKey for Hy2HeaderKey {
-    fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
-        self.0
-            .decrypt_in_place(
-                &sample[..self.sample_size()],
-                &mut first[0],
-                &mut rest[pn_offset - 1..pn_end],
-            )
-            .expect("QUIC header decrypt");
-    }
-
-    fn encrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
-        self.0
-            .encrypt_in_place(
-                &sample[..self.sample_size()],
-                &mut first[0],
-                &mut rest[pn_offset - 1..pn_end],
-            )
-            .expect("QUIC header encrypt");
-    }
-
-    fn sample_size(&self) -> usize {
-        self.0.sample_len()
-    }
-}
-
-struct Hy2PacketKey(Box<dyn RustlsPacketKey>);
-
-impl qcrypto::PacketKey for Hy2PacketKey {
-    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        let (header, payload_tag) = buf.split_at_mut(header_len);
-        let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-        let tag = self
-            .0
-            .encrypt_in_place(packet, header, payload)
-            .expect("QUIC packet encrypt");
-        tag_storage.copy_from_slice(tag.as_ref());
-    }
-
-    fn decrypt(
-        &self,
-        packet: u64,
-        header: &[u8],
-        payload: &mut BytesMut,
-    ) -> Result<(), CryptoError> {
-        let plain = self
-            .0
-            .decrypt_in_place(packet, header, payload.as_mut())
-            .map_err(|_| CryptoError)?;
-        let plain_len = plain.len();
-        payload.truncate(plain_len);
-        Ok(())
-    }
-
-    fn tag_len(&self) -> usize {
-        self.0.tag_len()
-    }
-
-    fn confidentiality_limit(&self) -> u64 {
-        self.0.confidentiality_limit()
-    }
-
-    fn integrity_limit(&self) -> u64 {
-        self.0.integrity_limit()
-    }
-}
-
-fn interpret_quic_version(version: u32) -> Result<RustlsQuicVersion, UnsupportedVersion> {
-    match version {
-        0xff00_001d..=0xff00_0020 => Ok(RustlsQuicVersion::V1Draft),
-        0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(RustlsQuicVersion::V1),
-        _ => Err(UnsupportedVersion),
-    }
-}
-
-fn build_initial_keys(
-    version: RustlsQuicVersion,
-    dst_cid: ConnectionId,
-    side: Side,
-    suite: &RustlsQuicSuite,
-) -> Keys {
-    let rside = match side {
-        Side::Client => rustls::Side::Client,
-        Side::Server => rustls::Side::Server,
-    };
-    let keys = suite.keys(&dst_cid, rside, version);
-    Keys {
-        header: KeyPair {
-            local: Box::new(Hy2HeaderKey(keys.local.header)),
-            remote: Box::new(Hy2HeaderKey(keys.remote.header)),
-        },
-        packet: KeyPair {
-            local: Box::new(Hy2PacketKey(keys.local.packet)),
-            remote: Box::new(Hy2PacketKey(keys.remote.packet)),
-        },
-    }
-}
-
-fn find_initial_quic_suite(
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-) -> V2Result<RustlsQuicSuite> {
-    provider
-        .cipher_suites
-        .iter()
-        .find_map(|cs| match (cs.suite(), cs.tls13()) {
-            (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(t13)) => t13.quic_suite(),
-            _ => None,
-        })
-        .ok_or_else(|| V2Error::crypto("CryptoProvider missing QUIC TLS13_AES_128_GCM_SHA256"))
-}
-
-pub struct Hy2HandshakeMeta {
-    pub protocol: Option<Vec<u8>>,
-    pub server_name: Option<String>,
-}
-
-struct Hy2QuicSession {
-    version: RustlsQuicVersion,
-    got_handshake_data: bool,
-    next_secrets: Option<Secrets>,
-    inner: RustlsQuicConn,
-    suite: RustlsQuicSuite,
-}
-
-impl Hy2QuicSession {
-    fn side(&self) -> Side {
-        match self.inner {
-            RustlsQuicConn::Client(_) => Side::Client,
-            RustlsQuicConn::Server(_) => Side::Server,
-        }
-    }
-}
-
-impl qcrypto::Session for Hy2QuicSession {
-    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
-        build_initial_keys(self.version, *dst_cid, side, &self.suite)
-    }
-
-    fn handshake_data(&self) -> Option<Box<dyn StdAny>> {
-        if !self.got_handshake_data {
-            return None;
-        }
-        Some(Box::new(Hy2HandshakeMeta {
-            protocol: self.inner.alpn_protocol().map(ToOwned::to_owned),
-            server_name: match &self.inner {
-                RustlsQuicConn::Client(_) => None,
-                RustlsQuicConn::Server(s) => s.server_name().map(ToOwned::to_owned),
-            },
-        }))
-    }
-
-    fn peer_identity(&self) -> Option<Box<dyn StdAny>> {
-        self.inner
-            .peer_certificates()
-            .map(|v| -> Box<dyn StdAny> {
-                Box::new(
-                    v.iter()
-                        .map(|c| c.clone().into_owned())
-                        .collect::<Vec<CertificateDer<'static>>>(),
-                )
-            })
-    }
-
-    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn qcrypto::PacketKey>)> {
-        let keys = self.inner.zero_rtt_keys()?;
-        Some((
-            Box::new(Hy2HeaderKey(keys.header)),
-            Box::new(Hy2PacketKey(keys.packet)),
-        ))
-    }
-
-    fn early_data_accepted(&self) -> Option<bool> {
-        match &self.inner {
-            RustlsQuicConn::Client(c) => Some(c.is_early_data_accepted()),
-            RustlsQuicConn::Server(_) => None,
-        }
-    }
-
-    fn is_handshaking(&self) -> bool {
-        self.inner.is_handshaking()
-    }
-
-    #[allow(deprecated)]
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
-            if let Some(alert) = self.inner.alert() {
-                TransportError {
-                    code: TransportErrorCode::crypto(alert.into()),
-                    frame: None,
-                    reason: e.to_string(),
-                }
-            } else {
-                TransportError {
-                    code: TransportErrorCode::PROTOCOL_VIOLATION,
-                    frame: None,
-                    reason: format!("TLS error: {e}"),
-                }
-            }
-        })?;
-        if !self.got_handshake_data {
-            let has_sni = match &self.inner {
-                RustlsQuicConn::Client(_) => false,
-                RustlsQuicConn::Server(s) => s.server_name().is_some(),
-            };
-            if self.inner.alpn_protocol().is_some() || has_sni || !self.is_handshaking() {
-                self.got_handshake_data = true;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
-        match self.inner.quic_transport_parameters() {
-            None => Ok(None),
-            Some(raw) => TransportParameters::read(self.side(), &mut io::Cursor::new(raw))
-                .map(Some)
-                .map_err(Into::into),
-        }
-    }
-
-    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
-        let keys = match self.inner.write_hs(buf)? {
-            KeyChange::Handshake { keys } => keys,
-            KeyChange::OneRtt { keys, next } => {
-                self.next_secrets = Some(next);
-                keys
-            }
-        };
-        Some(Keys {
-            header: KeyPair {
-                local: Box::new(Hy2HeaderKey(keys.local.header)),
-                remote: Box::new(Hy2HeaderKey(keys.remote.header)),
-            },
-            packet: KeyPair {
-                local: Box::new(Hy2PacketKey(keys.local.packet)),
-                remote: Box::new(Hy2PacketKey(keys.remote.packet)),
-            },
-        })
-    }
-
-    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn qcrypto::PacketKey>>> {
-        let secrets = self.next_secrets.as_mut()?;
-        let keys = secrets.next_packet_keys();
-        Some(KeyPair {
-            local: Box::new(Hy2PacketKey(keys.local)),
-            remote: Box::new(Hy2PacketKey(keys.remote)),
-        })
-    }
-
-    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
-        let Some(tag_offset) = payload.len().checked_sub(16) else {
-            return false;
-        };
-        let mut aad = Vec::with_capacity(1 + orig_dst_cid.len() + header.len() + tag_offset);
-        aad.push(orig_dst_cid.len() as u8);
-        aad.extend_from_slice(orig_dst_cid);
-        aad.extend_from_slice(header);
-        aad.extend_from_slice(&payload[..tag_offset]);
-        let tag = &payload[tag_offset..];
-
-        let (nonce, key) = match self.version {
-            RustlsQuicVersion::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            RustlsQuicVersion::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
-            _ => return false,
-        };
-        let cipher = Aes128Gcm::new((&key).into());
-        cipher
-            .decrypt_in_place_detached((&nonce).into(), &aad, &mut [], tag.into())
-            .is_ok()
-    }
-
-    fn export_keying_material(
-        &self,
-        output: &mut [u8],
-        label: &[u8],
-        context: &[u8],
-    ) -> Result<(), ExportKeyingMaterialError> {
-        self.inner
-            .export_keying_material(output, label, Some(context))
-            .map(|_| ())
-            .map_err(|_| ExportKeyingMaterialError)
-    }
-}
-
-struct Hy2QuicClientCrypto {
-    inner: Arc<rustls::ClientConfig>,
-    initial: RustlsQuicSuite,
-}
-
-impl Hy2QuicClientCrypto {
-    fn from_rustls(cfg: rustls::ClientConfig) -> V2Result<Self> {
-        let initial = find_initial_quic_suite(cfg.crypto_provider())?;
-        Ok(Self {
-            inner: Arc::new(cfg),
-            initial,
-        })
-    }
-}
-
-impl qcrypto::ClientConfig for Hy2QuicClientCrypto {
-    fn start_session(
-        self: Arc<Self>,
-        version: u32,
-        server_name: &str,
-        params: &TransportParameters,
-    ) -> Result<Box<dyn qcrypto::Session>, ConnectError> {
-        let version = interpret_quic_version(version)?;
-        let sni = ServerName::try_from(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
-            .to_owned();
-        let mut tp = Vec::new();
-        params.write(&mut tp);
-        let conn = rustls::quic::ClientConnection::new(Arc::clone(&self.inner), version, sni, tp)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        Ok(Box::new(Hy2QuicSession {
-            version,
-            got_handshake_data: false,
-            next_secrets: None,
-            inner: RustlsQuicConn::Client(conn),
-            suite: self.initial,
-        }))
-    }
-}
-
-struct Hy2QuicServerCrypto {
-    inner: Arc<rustls::ServerConfig>,
-    initial: RustlsQuicSuite,
-}
-
-impl Hy2QuicServerCrypto {
-    fn from_rustls(cfg: rustls::ServerConfig) -> V2Result<Self> {
-        let initial = find_initial_quic_suite(cfg.crypto_provider())?;
-        Ok(Self {
-            inner: Arc::new(cfg),
-            initial,
-        })
-    }
-}
-
-impl qcrypto::ServerConfig for Hy2QuicServerCrypto {
-    fn initial_keys(
-        &self,
-        version: u32,
-        dst_cid: &ConnectionId,
-    ) -> Result<Keys, UnsupportedVersion> {
-        let version = interpret_quic_version(version)?;
-        Ok(build_initial_keys(version, *dst_cid, Side::Server, &self.initial))
-    }
-
-    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
-        let version = interpret_quic_version(version).expect("validated version");
-        let (nonce, key) = match version {
-            RustlsQuicVersion::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            RustlsQuicVersion::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
-            _ => unreachable!(),
-        };
-        let mut aad = Vec::with_capacity(1 + orig_dst_cid.len() + packet.len());
-        aad.push(orig_dst_cid.len() as u8);
-        aad.extend_from_slice(orig_dst_cid);
-        aad.extend_from_slice(packet);
-        let cipher = Aes128Gcm::new((&key).into());
-        let tag = cipher
-            .encrypt_in_place_detached((&nonce).into(), &aad, &mut [])
-            .expect("retry tag AES-128-GCM");
-        let mut out = [0u8; 16];
-        out.copy_from_slice(tag.as_slice());
-        out
-    }
-
-    fn start_session(
-        self: Arc<Self>,
-        version: u32,
-        params: &TransportParameters,
-    ) -> Box<dyn qcrypto::Session> {
-        let version = interpret_quic_version(version).expect("validated version");
-        let mut tp = Vec::new();
-        params.write(&mut tp);
-        let conn = rustls::quic::ServerConnection::new(Arc::clone(&self.inner), version, tp)
-            .expect("QUIC ServerConnection");
-        Box::new(Hy2QuicSession {
-            version,
-            got_handshake_data: false,
-            next_secrets: None,
-            inner: RustlsQuicConn::Server(conn),
-            suite: self.initial,
-        })
-    }
-}
+// All `quinn_proto::crypto` + `rustls::quic` + `pure_rust_crypto_provider()` plumbing is
+// delegated to `v2ray_transport::quic::{build_pure_rust_quinn_client_config,
+// build_pure_rust_quinn_server_config, build_pure_rust_quinn_endpoint_config}`.
 
 // ============================================================================
 // 7. `QuicBiStream`, `Hy2UdpSessionStream`, and `Hysteria2Transport` (`TransportPlugin`)
@@ -2041,11 +1561,21 @@ fn decode_internal_udp_body(body: &[u8]) -> V2Result<(String, Vec<u8>)> {
     Ok((addr, body[n + addr_len..].to_vec()))
 }
 
+#[inline]
+fn next_nonzero_pkt_id(counter: &AtomicU16) -> u16 {
+    loop {
+        let v = counter.fetch_add(1, Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
 struct Hy2UdpSessionStream {
     conn: QuinnConnection,
     session_id: u32,
     next_pkt_id: Arc<AtomicU16>,
-    rx_ch: mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    rx_ch: mpsc::Receiver<(String, Vec<u8>)>,
     rx_buf: Vec<u8>,
     rx_offset: usize,
     tx_buf: Vec<u8>,
@@ -2062,17 +1592,19 @@ impl Drop for Hy2UdpSessionStream {
 
 impl Hy2UdpSessionStream {
     fn send_datagram_message(&self, addr: &str, payload: &[u8]) -> io::Result<()> {
-        let max_dgram = self.conn.max_datagram_size().unwrap_or(1200).max(256);
-        let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        let peer_max = self.conn.max_datagram_size();
+        let max_dgram = peer_max.unwrap_or(1200).max(256);
+        let pkt_id = next_nonzero_pkt_id(&self.next_pkt_id);
         let frags = fragment_udp_message(self.session_id, pkt_id, addr, payload, max_dgram)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         for frag in frags {
             let wire = frag
                 .encode()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            self.conn
-                .send_datagram(wire.into())
-                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+            if let Err(e) = self.conn.send_datagram(wire.into()) {
+                tracing::debug!(?peer_max, sid = self.session_id, addr, error = %e, "hy2 send_datagram failed");
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()));
+            }
         }
         Ok(())
     }
@@ -2183,7 +1715,7 @@ fn extract_tls_config(sc: Option<&StreamConfig>) -> V2Result<TlsConfig> {
 }
 
 fn build_hy2_transport_params(
-    cfg: &Hy2TransportConfig,
+    _cfg: &Hy2TransportConfig,
     brutal_rate: Option<SharedBrutalRate>,
 ) -> QuinnTransportConfig {
     let mut tc = QuinnTransportConfig::default();
@@ -2191,20 +1723,45 @@ fn build_hy2_transport_params(
         VarInt::from_u32(30_000).into(),
     ));
     tc.keep_alive_interval(Some(Duration::from_secs(10)));
-    if cfg.use_udp_extension {
-        tc.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        tc.datagram_send_buffer_size(2 * 1024 * 1024);
-    }
+    // Match official Go hysteria2 (`client.go:89`, `server.go:58`): always advertise QUIC datagram
+    // transport support; actual UDP session forwarding remains gated on `cfg.use_udp_extension`.
+    tc.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    tc.datagram_send_buffer_size(2 * 1024 * 1024);
     if let Some(rate) = brutal_rate {
         tc.congestion_controller_factory(Arc::new(BrutalConfig::new(rate)));
     }
     tc
 }
 
+const MAX_HY2_UDP_SESSIONS: usize = 1024;
+const HY2_UDP_SESSION_IDLE_TTL: Duration = Duration::from_secs(60);
+const HY2_UDP_SESSION_CHAN_CAP: usize = 256;
+
+struct Hy2UdpSessionSlot {
+    tx: mpsc::Sender<(String, Vec<u8>)>,
+    last_active: Instant,
+}
+
+/// Spawn a background task draining peer HTTP/3 unidirectional control & QPACK streams so they
+/// never stall QUIC flow control or trigger `H3_CLOSED_CRITICAL_STREAM` (`REV-P0-23`).
+fn spawn_h3_uni_drain_loop(conn: QuinnConnection) {
+    tokio::spawn(async move {
+        while let Ok(mut uni_recv) = conn.accept_uni().await {
+            tokio::spawn(async move {
+                let mut sink = [0u8; 1024];
+                while let Ok(Some(_)) = uni_recv.read(&mut sink).await {}
+            });
+        }
+    });
+}
+
 struct PooledHy2Client {
     endpoint: Endpoint,
     conn: QuinnConnection,
-    udp_sessions: Arc<DashMap<u32, mpsc::UnboundedSender<(String, Vec<u8>)>>>,
+    /// Keep the HTTP/3 critical control `SendStream` alive for the full QUIC connection lifetime
+    /// (`REV-P0-23`, RFC 9114 §6.2.1: dropping it sends FIN -> `H3_CLOSED_CRITICAL_STREAM`).
+    _h3_ctrl_stream: Option<SendStream>,
+    udp_sessions: Arc<DashMap<u32, Hy2UdpSessionSlot>>,
     next_session_id: AtomicU32,
     next_pkt_id: Arc<AtomicU16>,
     server_udp_supported: bool,
@@ -2217,13 +1774,15 @@ impl PooledHy2Client {
 }
 
 struct Hy2ClientPool {
-    clients: AsyncMutex<HashMap<String, Arc<PooledHy2Client>>>,
+    clients: Mutex<HashMap<String, Arc<PooledHy2Client>>>,
+    dial_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl Hy2ClientPool {
     fn new() -> Self {
         Self {
-            clients: AsyncMutex::new(HashMap::new()),
+            clients: Mutex::new(HashMap::new()),
+            dial_locks: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -2235,8 +1794,9 @@ impl TransientLifecycle for Hy2ClientPool {
     }
 
     async fn close_transient(&self) -> V2Result<()> {
-        let mut g = self.clients.lock().await;
-        for (_, c) in g.drain() {
+        let drained: Vec<_> = self.clients.lock().drain().collect();
+        self.dial_locks.lock().clear();
+        for (_, c) in drained {
             c.conn.close(VarInt::from_u32(0), b"closing");
             c.endpoint.close(VarInt::from_u32(0), b"closing");
         }
@@ -2288,7 +1848,9 @@ impl Hysteria2Transport {
 
         let mut rustls_client =
             v2ray_transport::tls::build_rustls_client_config(tls_cfg, None)?;
-        if rustls_client.alpn_protocols.is_empty() {
+        // CRITICAL (`REV-P0-23`): `build_rustls_client_config` defaults ALPN to `["h2", "http/1.1"]`;
+        // force `["h3"]` whenever `TlsConfig.next_protocol` is empty!
+        if tls_cfg.next_protocol.is_empty() {
             rustls_client.alpn_protocols = vec![b"h3".to_vec()];
         }
 
@@ -2308,14 +1870,14 @@ impl Hysteria2Transport {
             SharedBrutalRate::new(bps)
         });
 
-        let quic_crypto = Arc::new(Hy2QuicClientCrypto::from_rustls(rustls_client)?);
-        let mut qclient_cfg = QuinnClientConfig::new(quic_crypto);
+        let mut qclient_cfg =
+            v2ray_transport::quic::build_pure_rust_quinn_client_config(Arc::new(rustls_client))?;
         qclient_cfg.transport_config(Arc::new(build_hy2_transport_params(
             hy2_cfg,
             shared_rate.clone(),
         )));
 
-        let ep_cfg = QuinnEndpointConfig::new(Arc::new(Hy2HmacKey::random()));
+        let ep_cfg = v2ray_transport::quic::build_pure_rust_quinn_endpoint_config();
         let mut endpoint = Endpoint::new_with_abstract_socket(
             ep_cfg,
             None,
@@ -2334,13 +1896,20 @@ impl Hysteria2Transport {
             .await
             .map_err(|e| V2Error::other(format!("Hysteria2 QUIC handshake failed: {e}")))?;
 
-        // 1. Open HTTP/3 control stream (uni) and send SETTINGS
-        if let Ok(mut ctrl_uni) = conn.open_uni().await {
-            let settings_bytes = encode_h3_control_settings(hy2_cfg.use_udp_extension)?;
-            let _ = ctrl_uni.write_all(&settings_bytes).await;
-        }
+        // Drain peer HTTP/3 unidirectional control & QPACK streams in the background.
+        spawn_h3_uni_drain_loop(conn.clone());
 
-        // 2. Authenticate via HTTP/3 `POST https://hysteria/authenticate` -> expect `:status = 233`
+        // 1. Open HTTP/3 control stream (uni), send SETTINGS, and KEEP IT OPEN (`REV-P0-23`).
+        let h3_ctrl_stream = match conn.open_uni().await {
+            Ok(mut ctrl_uni) => {
+                let settings_bytes = encode_h3_control_settings(hy2_cfg.use_udp_extension)?;
+                let _ = ctrl_uni.write_all(&settings_bytes).await;
+                Some(ctrl_uni)
+            }
+            Err(_) => None,
+        };
+
+        // 2. Authenticate via HTTP/3 `POST https://hysteria/auth` -> expect `:status = 233`
         let (mut auth_send, mut auth_recv) = conn
             .open_bi()
             .await
@@ -2357,10 +1926,11 @@ impl Hysteria2Transport {
 
         let resp_headers = read_h3_headers_frame(&mut auth_recv).await?;
         let auth_resp = parse_h3_auth_response_headers(&resp_headers)?;
+        tracing::debug!(?resp_headers, ?auth_resp, max_dgram = ?conn.max_datagram_size(), "hy2 client auth response");
         if auth_resp.status != HY2_AUTH_STATUS_OK {
             conn.close(VarInt::from_u32(0x100), b"auth failed");
             return Err(V2Error::crypto(format!(
-                "Hysteria2 `/authenticate` rejected with HTTP/3 status {}",
+                "Hysteria2 `/auth` rejected with HTTP/3 status {}",
                 auth_resp.status
             )));
         }
@@ -2373,8 +1943,7 @@ impl Hysteria2Transport {
             }
         }
 
-        let udp_sessions: Arc<DashMap<u32, mpsc::UnboundedSender<(String, Vec<u8>)>>> =
-            Arc::new(DashMap::new());
+        let udp_sessions: Arc<DashMap<u32, Hy2UdpSessionSlot>> = Arc::new(DashMap::new());
         if hy2_cfg.use_udp_extension {
             let dgram_conn = conn.clone();
             let sessions_map = Arc::clone(&udp_sessions);
@@ -2385,8 +1954,9 @@ impl Hysteria2Transport {
                         continue;
                     };
                     if let Some((sid, addr, full_payload)) = defrag.feed(msg) {
-                        if let Some(tx) = sessions_map.get(&sid) {
-                            let _ = tx.send((addr, full_payload));
+                        if let Some(mut slot) = sessions_map.get_mut(&sid) {
+                            slot.last_active = Instant::now();
+                            let _ = slot.tx.try_send((addr, full_payload));
                         }
                     }
                 }
@@ -2397,6 +1967,7 @@ impl Hysteria2Transport {
         Ok(Arc::new(PooledHy2Client {
             endpoint,
             conn,
+            _h3_ctrl_stream: h3_ctrl_stream,
             udp_sessions,
             next_session_id: AtomicU32::new(1),
             next_pkt_id: Arc::new(AtomicU16::new(1)),
@@ -2430,6 +2001,12 @@ impl TransportPlugin for Hysteria2Transport {
         "hysteria2"
     }
 
+    /// CRITICAL (`REV-P0-02`): Hysteria2 runs TLS 1.3 natively inside QUIC — prevent
+    /// `v2ray-transport::internet` from wrapping a second TLS layer around the QUIC stream!
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -2451,24 +2028,42 @@ impl TransportPlugin for Hysteria2Transport {
             hy2_cfg.password,
             hy2_cfg.use_udp_extension
         );
-        let client = {
-            let mut g = pool.clients.lock().await;
-            if let Some(existing) = g.get(&pool_key) {
-                if existing.is_healthy() {
-                    Arc::clone(existing)
-                } else {
-                    g.remove(&pool_key);
-                    let fresh =
-                        Self::connect_authenticated_client(&dest, &hy2_cfg, &tls_cfg, instance)
-                            .await?;
-                    g.insert(pool_key, Arc::clone(&fresh));
-                    fresh
-                }
+
+        // Lock-free fast path + per-key singleflight dial (NEVER hold global pool lock across `.await`!).
+        let fast_hit = {
+            pool.clients
+                .lock()
+                .get(&pool_key)
+                .filter(|c| c.is_healthy())
+                .cloned()
+        };
+        let client = if let Some(existing) = fast_hit {
+            existing
+        } else {
+            let key_lock = {
+                let mut locks = pool.dial_locks.lock();
+                Arc::clone(
+                    locks
+                        .entry(pool_key.clone())
+                        .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                )
+            };
+            let _guard = key_lock.lock().await;
+            let recheck_hit = {
+                pool.clients
+                    .lock()
+                    .get(&pool_key)
+                    .filter(|c| c.is_healthy())
+                    .cloned()
+            };
+            if let Some(existing) = recheck_hit {
+                existing
             } else {
                 let fresh =
-                    Self::connect_authenticated_client(&dest, &hy2_cfg, &tls_cfg, instance)
-                        .await?;
-                g.insert(pool_key, Arc::clone(&fresh));
+                    Self::connect_authenticated_client(&dest, &hy2_cfg, &tls_cfg, instance).await?;
+                pool.clients
+                    .lock()
+                    .insert(pool_key.clone(), Arc::clone(&fresh));
                 fresh
             }
         };
@@ -2488,8 +2083,14 @@ impl TransportPlugin for Hysteria2Transport {
                 ));
             }
             let sid = client.next_session_id.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = mpsc::unbounded_channel();
-            client.udp_sessions.insert(sid, tx);
+            let (tx, rx) = mpsc::channel(HY2_UDP_SESSION_CHAN_CAP);
+            client.udp_sessions.insert(
+                sid,
+                Hy2UdpSessionSlot {
+                    tx,
+                    last_active: Instant::now(),
+                },
+            );
             let sessions_ref = Arc::clone(&client.udp_sessions);
             let stream = Hy2UdpSessionStream {
                 conn: client.conn.clone(),
@@ -2551,9 +2152,11 @@ impl TransportPlugin for Hysteria2Transport {
             &tls_cfg,
             Some("hysteria.internal.v2fly.org"),
         )?;
-        if rustls_srv.alpn_protocols.is_empty() {
+        // CRITICAL (`REV-P0-23`): force `["h3"]` whenever `TlsConfig.next_protocol` is empty!
+        if tls_cfg.next_protocol.is_empty() {
             rustls_srv.alpn_protocols = vec![b"h3".to_vec()];
         }
+        let rustls_srv = Arc::new(rustls_srv);
 
         let up_mbps = hy2_cfg.congestion.as_ref().map_or(0, |c| c.up_mbps);
         let down_mbps = hy2_cfg.congestion.as_ref().map_or(0, |c| c.down_mbps);
@@ -2568,10 +2171,9 @@ impl TransportPlugin for Hysteria2Transport {
             100 * BYTES_PER_MBPS
         };
 
-        let quic_srv_crypto = Arc::new(Hy2QuicServerCrypto::from_rustls(rustls_srv)?);
-        let mut qserver_cfg =
-            QuinnServerConfig::new(quic_srv_crypto, Arc::new(Hy2HandshakeTokenKey::random()));
-        qserver_cfg.transport_config(Arc::new(build_hy2_transport_params(
+        let mut default_qserver_cfg =
+            v2ray_transport::quic::build_pure_rust_quinn_server_config(Arc::clone(&rustls_srv))?;
+        default_qserver_cfg.transport_config(Arc::new(build_hy2_transport_params(
             &hy2_cfg,
             use_brutal.then(|| SharedBrutalRate::new(server_initial_bps)),
         )));
@@ -2584,10 +2186,10 @@ impl TransportPlugin for Hysteria2Transport {
         let expected_pw = expected_pw.to_owned();
         let abstract_sock = SalamanderUdpSocket::wrap_std(std_sock, salamander)?;
 
-        let ep_cfg = QuinnEndpointConfig::new(Arc::new(Hy2HmacKey::random()));
+        let ep_cfg = v2ray_transport::quic::build_pure_rust_quinn_endpoint_config();
         let endpoint = Endpoint::new_with_abstract_socket(
             ep_cfg,
-            Some(qserver_cfg),
+            Some(default_qserver_cfg),
             abstract_sock,
             Arc::new(TokioRuntime),
         )?;
@@ -2608,21 +2210,53 @@ impl TransportPlugin for Hysteria2Transport {
                 let cb = Arc::clone(&on_conn);
                 let pw = expected_pw.clone();
                 let cfg_clone = hy2_cfg.clone();
+                let srv_tls = Arc::clone(&rustls_srv);
                 tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else {
-                        return;
-                    };
-                    if let Ok(mut ctrl) = conn.open_uni().await {
-                        if let Ok(settings) = encode_h3_control_settings(cfg_clone.use_udp_extension)
-                        {
-                            let _ = ctrl.write_all(&settings).await;
+                    // Per-connection `SharedBrutalRate` (`REV-P1-10`): each accepted QUIC client
+                    // negotiates its own independent Brutal transmit rate via `Hysteria-CC-RX`!
+                    let conn_brutal_rate =
+                        use_brutal.then(|| SharedBrutalRate::new(server_initial_bps));
+                    let conn = if let Ok(mut per_conn_cfg) =
+                        v2ray_transport::quic::build_pure_rust_quinn_server_config(srv_tls)
+                    {
+                        per_conn_cfg.transport_config(Arc::new(build_hy2_transport_params(
+                            &cfg_clone,
+                            conn_brutal_rate.clone(),
+                        )));
+                        match incoming.accept_with(Arc::new(per_conn_cfg)) {
+                            Ok(connecting) => match connecting.await {
+                                Ok(c) => c,
+                                Err(_) => return,
+                            },
+                            Err(_) => return,
                         }
-                    }
+                    } else {
+                        match incoming.await {
+                            Ok(c) => c,
+                            Err(_) => return,
+                        }
+                    };
+
+                    // Drain client HTTP/3 unidirectional control & QPACK streams (`REV-P0-23`).
+                    spawn_h3_uni_drain_loop(conn.clone());
+
+                    // Open server HTTP/3 control stream (uni), send SETTINGS, and KEEP IT ALIVE (`REV-P0-23`).
+                    let _server_h3_ctrl_stream = match conn.open_uni().await {
+                        Ok(mut ctrl) => {
+                            if let Ok(settings) =
+                                encode_h3_control_settings(cfg_clone.use_udp_extension)
+                            {
+                                let _ = ctrl.write_all(&settings).await;
+                            }
+                            Some(ctrl)
+                        }
+                        Err(_) => None,
+                    };
 
                     let authenticated = Arc::new(AtomicBool::new(false));
-                    let udp_sessions: Arc<
-                        DashMap<u32, mpsc::UnboundedSender<(String, Vec<u8>)>>,
-                    > = Arc::new(DashMap::new());
+                    let auth_notify = Arc::new(Notify::new());
+                    let udp_sessions: Arc<DashMap<u32, Hy2UdpSessionSlot>> =
+                        Arc::new(DashMap::new());
                     let next_pkt_id = Arc::new(AtomicU16::new(1));
 
                     if cfg_clone.use_udp_extension {
@@ -2634,22 +2268,47 @@ impl TransportPlugin for Hysteria2Transport {
                         tokio::spawn(async move {
                             let mut defrag = Hy2UdpDefragmenter::default();
                             while let Ok(raw) = dconn.read_datagram().await {
-                                if !auth_flag.load(Ordering::Acquire) {
+                                let is_auth = auth_flag.load(Ordering::Acquire);
+                                tracing::debug!(len = raw.len(), is_auth, "hy2 server received QUIC datagram");
+                                if !is_auth {
                                     continue;
                                 }
-                                let Ok(msg) = Hy2UdpMessage::decode(&raw) else {
-                                    continue;
+                                let msg = match Hy2UdpMessage::decode(&raw) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        tracing::debug!(error = %e, "hy2 server UDP decode failed");
+                                        continue;
+                                    }
                                 };
                                 let Some((sid, addr, full_data)) = defrag.feed(msg) else {
                                     continue;
                                 };
-                                if let Some(tx) = sessions_map.get(&sid) {
-                                    let _ = tx.send((addr, full_data));
+                                let now = Instant::now();
+                                if let Some(mut slot) = sessions_map.get_mut(&sid) {
+                                    slot.last_active = now;
+                                    let _ = slot.tx.try_send((addr, full_data));
                                     continue;
                                 }
-                                let (tx, rx) = mpsc::unbounded_channel();
-                                let _ = tx.send((addr, full_data));
-                                sessions_map.insert(sid, tx);
+                                // Enforce bounded UDP session table with idle eviction (`REV-P1-10`).
+                                if sessions_map.len() >= MAX_HY2_UDP_SESSIONS {
+                                    sessions_map.retain(|_, s| {
+                                        !s.tx.is_closed()
+                                            && now.saturating_duration_since(s.last_active)
+                                                < HY2_UDP_SESSION_IDLE_TTL
+                                    });
+                                    if sessions_map.len() >= MAX_HY2_UDP_SESSIONS {
+                                        continue;
+                                    }
+                                }
+                                let (tx, rx) = mpsc::channel(HY2_UDP_SESSION_CHAN_CAP);
+                                let _ = tx.try_send((addr, full_data));
+                                sessions_map.insert(
+                                    sid,
+                                    Hy2UdpSessionSlot {
+                                        tx,
+                                        last_active: now,
+                                    },
+                                );
                                 let map_drop = Arc::clone(&sessions_map);
                                 let udp_stream = Hy2UdpSessionStream {
                                     conn: dconn.clone(),
@@ -2675,78 +2334,103 @@ impl TransportPlugin for Hysteria2Transport {
                         });
                     }
 
+                    // Race-free `accept_bi()` dispatch (`REV-P1-10`): classify each stream by its
+                    // leading QUIC varint (`0x401` TCP request vs HTTP/3 `/authenticate` HEADERS).
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         let conn_c = conn.clone();
                         let auth_flag = Arc::clone(&authenticated);
+                        let auth_wait = Arc::clone(&auth_notify);
                         let pw_c = pw.clone();
                         let cfg_c = cfg_clone.clone();
+                        let brutal_c = conn_brutal_rate.clone();
                         let cb_tcp = Arc::clone(&cb);
                         tokio::spawn(async move {
-                            if !auth_flag.load(Ordering::Acquire) {
-                                let Ok(headers) = read_h3_headers_frame(&mut recv).await else {
-                                    return;
-                                };
-                                let Ok(req) = parse_h3_auth_request_headers(&headers) else {
-                                    let _ = send
-                                        .write_all(
-                                            &encode_h3_auth_response(&H3AuthResponse {
-                                                status: 404,
-                                                udp_enabled: false,
-                                                cc_rx_bps: None,
-                                            })
-                                            .unwrap_or_default(),
-                                        )
-                                        .await;
-                                    let _ = send.finish();
-                                    return;
-                                };
-                                // Go `hub.go:121`: `if auth == a.Password || a.Password == ""`
-                                let ok = pw_c.is_empty() || req.auth == pw_c;
-                                if ok {
-                                    auth_flag.store(true, Ordering::Release);
-                                    let cc_rx_bps = if cfg_c.ignore_client_bandwidth {
-                                        None
-                                    } else {
-                                        Some(down_mbps.saturating_mul(BYTES_PER_MBPS))
+                            let Ok(first_ft) = read_varint(&mut recv).await else {
+                                return;
+                            };
+                            if first_ft == FRAME_TYPE_TCP_REQUEST {
+                                if !auth_flag.load(Ordering::Acquire) {
+                                    // Wait briefly in case `/authenticate` on stream 0 is finishing concurrently.
+                                    let wait_auth = async {
+                                        loop {
+                                            let notified = auth_wait.notified();
+                                            if auth_flag.load(Ordering::Acquire) {
+                                                return true;
+                                            }
+                                            notified.await;
+                                        }
                                     };
-                                    if let Ok(resp_bytes) =
-                                        encode_h3_auth_response(&H3AuthResponse {
-                                            status: HY2_AUTH_STATUS_OK,
-                                            udp_enabled: cfg_c.use_udp_extension,
-                                            cc_rx_bps,
-                                        })
+                                    if tokio::time::timeout(Duration::from_secs(4), wait_auth)
+                                        .await
+                                        .is_err()
                                     {
-                                        let _ = send.write_all(&resp_bytes).await;
+                                        return;
                                     }
-                                    let _ = send.finish();
-                                } else {
-                                    if let Ok(resp_bytes) =
-                                        encode_h3_auth_response(&H3AuthResponse {
+                                }
+                                let meta = ConnectionMeta {
+                                    local_addr: Some(actual_local),
+                                    remote_addr: Some(conn_c.remote_address()),
+                                    negotiated_alpn: Some(Arc::from(ALPN_MARKER_HY2_TCP)),
+                                    ..ConnectionMeta::default()
+                                };
+                                cb_tcp(Box::new(QuicBiStream::new(send, recv)), meta);
+                                return;
+                            }
+
+                            // Otherwise handle HTTP/3 request stream (`/authenticate` or 404 masquerade).
+                            let Ok(headers) =
+                                read_h3_headers_frame_after_type(first_ft, &mut recv).await
+                            else {
+                                return;
+                            };
+                            let Ok(req) = parse_h3_auth_request_headers(&headers) else {
+                                let _ = send
+                                    .write_all(
+                                        &encode_h3_auth_response(&H3AuthResponse {
                                             status: 404,
                                             udp_enabled: false,
                                             cc_rx_bps: None,
                                         })
-                                    {
-                                        let _ = send.write_all(&resp_bytes).await;
+                                        .unwrap_or_default(),
+                                    )
+                                    .await;
+                                let _ = send.finish();
+                                return;
+                            };
+                            // Go `hub.go:121`: `if auth == a.Password || a.Password == ""`
+                            let ok = pw_c.is_empty() || req.auth == pw_c;
+                            if ok {
+                                // Dynamically tune THIS connection's Brutal transmit rate from `Hysteria-CC-RX`!
+                                if let Some(rate) = &brutal_c {
+                                    if !cfg_c.ignore_client_bandwidth && req.cc_rx_bps > 0 {
+                                        rate.set_bps(server_initial_bps.min(req.cc_rx_bps));
                                     }
-                                    let _ = send.finish();
                                 }
-                                return;
+                                auth_flag.store(true, Ordering::Release);
+                                auth_wait.notify_waiters();
+                                let cc_rx_bps = if cfg_c.ignore_client_bandwidth {
+                                    None
+                                } else {
+                                    Some(down_mbps.saturating_mul(BYTES_PER_MBPS))
+                                };
+                                if let Ok(resp_bytes) = encode_h3_auth_response(&H3AuthResponse {
+                                    status: HY2_AUTH_STATUS_OK,
+                                    udp_enabled: cfg_c.use_udp_extension,
+                                    cc_rx_bps,
+                                }) {
+                                    let _ = send.write_all(&resp_bytes).await;
+                                }
+                                let _ = send.finish();
+                            } else {
+                                if let Ok(resp_bytes) = encode_h3_auth_response(&H3AuthResponse {
+                                    status: 404,
+                                    udp_enabled: false,
+                                    cc_rx_bps: None,
+                                }) {
+                                    let _ = send.write_all(&resp_bytes).await;
+                                }
+                                let _ = send.finish();
                             }
-
-                            let Ok(ft) = read_varint(&mut recv).await else {
-                                return;
-                            };
-                            if ft != FRAME_TYPE_TCP_REQUEST {
-                                return;
-                            }
-                            let meta = ConnectionMeta {
-                                local_addr: Some(actual_local),
-                                remote_addr: Some(conn_c.remote_address()),
-                                negotiated_alpn: Some(Arc::from(ALPN_MARKER_HY2_TCP)),
-                                ..ConnectionMeta::default()
-                            };
-                            cb_tcp(Box::new(QuicBiStream::new(send, recv)), meta);
                         });
                     }
                 });
@@ -2795,35 +2479,30 @@ impl Hysteria2Inbound {
     ) -> V2Result<()> {
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
-        let (mut reader, writer) = tokio::io::split(conn);
-        let writer = Arc::new(AsyncMutex::new(writer));
+        let half_closed = Arc::new(AtomicBool::new(false));
+        let (mut reader, mut writer) = tokio::io::split(conn);
 
-        let tx_writer = Arc::clone(&writer);
+        let (relay, mut resp_rx) =
+            InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, self.packet_encoding);
+
         let tx_timer = timer.clone();
-        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<(Destination, Vec<u8>)>();
-
-        let downlink_task = tokio::spawn(async move {
+        let hc_down = Arc::clone(&half_closed);
+        let downlink = async {
             while let Some((src_dest, payload)) = resp_rx.recv().await {
                 let addr_str = format_hy2_net_addr(&src_dest);
                 if let Ok(frame) = encode_internal_udp_frame(&addr_str, &payload) {
                     tx_timer.update();
-                    let mut wg = tx_writer.lock().await;
-                    if wg.write_all(&frame).await.is_err() || wg.flush().await.is_err() {
-                        return;
-                    }
+                    writer.write_all(&frame).await?;
+                    writer.flush().await?;
                 }
             }
-        });
+            hc_down.store(true, Ordering::Release);
+            tx_timer.set_timeout(policy.timeouts.uplink_only);
+            Ok::<(), V2Error>(())
+        };
 
-        let relay = InboundUdpRelay::new(
-            ctx.clone(),
-            dispatcher,
-            self.packet_encoding,
-            move |src, data| {
-                let _ = resp_tx.send((src, data));
-            },
-        );
-
+        let t_up = timer.clone();
+        let hc_up = Arc::clone(&half_closed);
         let uplink = async {
             let mut len_b = [0u8; 4];
             loop {
@@ -2832,7 +2511,7 @@ impl Hysteria2Inbound {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
                     Err(e) => return Err(V2Error::Io(e)),
                 }
-                timer.update();
+                t_up.update();
                 let flen = u32::from_be_bytes(len_b) as usize;
                 if flen > 65_535 + HY2_MAX_ADDRESS_LEN {
                     return Err(V2Error::protocol("oversized Hysteria2 UDP internal frame"));
@@ -2845,16 +2524,25 @@ impl Hysteria2Inbound {
                     .dispatch_packet(Destination::udp(addr, port), &payload)
                     .await?;
             }
+            relay.close_uplinks().await;
+            hc_up.store(true, Ordering::Release);
+            t_up.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
-            res = uplink => res,
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
+            res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
         };
         timer.cancel();
-        downlink_task.abort();
+        drop(relay);
         outcome
     }
 }
@@ -3016,16 +2704,18 @@ impl OutboundProxy for Hysteria2Outbound {
         if is_hy2_udp {
             let cancel = CancellationToken::new();
             let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+            let half_closed = Arc::new(AtomicBool::new(false));
             let (mut s_read, mut s_write) = tokio::io::split(conn);
             let is_pa = packet_addr.is_some();
-            let mut pa_up = packet_addr;
-            let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target);
+            let pa_down = packet_addr.clone();
+            let pa_up = packet_addr;
 
             let t_up = timer.clone();
+            let hc_up = Arc::clone(&half_closed);
             let reader = link.reader.clone();
             let target_up = target.clone();
             let uplink = async move {
-                if let Some(ref mut pa) = pa_up {
+                if let Some(ref pa) = pa_up {
                     while let Some((dst_sa, payload)) = pa.recv_packet().await? {
                         t_up.update();
                         let frame = encode_internal_udp_frame(&dst_sa.to_string(), &payload)?;
@@ -3050,12 +2740,14 @@ impl OutboundProxy for Hysteria2Outbound {
                         s_write.flush().await?;
                     }
                 }
-                let _ = s_write.shutdown().await;
+                s_write.flush().await?;
+                hc_up.store(true, Ordering::Release);
                 t_up.set_timeout(policy.timeouts.downlink_only);
                 Ok::<(), V2Error>(())
             };
 
             let t_down = timer.clone();
+            let hc_down = Arc::clone(&half_closed);
             let writer = link.writer.clone();
             let downlink = async move {
                 let mut len_b = [0u8; 4];
@@ -3085,13 +2777,20 @@ impl OutboundProxy for Hysteria2Outbound {
                     }
                 }
                 writer.close();
+                hc_down.store(true, Ordering::Release);
                 t_down.set_timeout(policy.timeouts.uplink_only);
                 Ok::<(), V2Error>(())
             };
 
             let outcome = tokio::select! {
                 () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if half_closed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(V2Error::Timeout)
+                    }
+                }
                 res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
             };
             timer.cancel();
@@ -3100,6 +2799,7 @@ impl OutboundProxy for Hysteria2Outbound {
                 link.writer.interrupt();
             } else {
                 link.writer.close();
+                link.reader.interrupt();
             }
             return outcome;
         }
@@ -3113,19 +2813,13 @@ impl OutboundProxy for Hysteria2Outbound {
             encode_tcp_request(&addr_str, &pad)?
         };
 
-        let mut uplink_eof = false;
         if let Some(first) = try_read_first_payload(&link.reader, FIRST_PAYLOAD_TIMEOUT).await? {
-            if first.is_empty() {
-                uplink_eof = true;
-            } else {
+            if !first.is_empty() {
                 req_wire.extend_from_slice(&first);
             }
         }
         conn.write_all(&req_wire).await?;
         conn.flush().await?;
-        if uplink_eof {
-            let _ = conn.shutdown().await;
-        }
 
         let (ok, err_msg) = read_tcp_response(&mut conn).await?;
         if !ok {
@@ -3285,6 +2979,26 @@ mod tests {
             decode_qpack_huffman(&huff_bytes).unwrap(),
             b"www.example.com"
         );
+
+        // 5. Official Go hysteria2 HTTP/3 `/auth` path & control SETTINGS frame (must omit 0x33!)
+        let auth_frame = encode_h3_auth_request(&H3AuthRequest {
+            auth: "secret".into(),
+            cc_rx_bps: 12_500_000,
+        })
+        .unwrap();
+        let (ft, n1) = decode_varint(&auth_frame).unwrap();
+        assert_eq!(ft, H3_FRAME_HEADERS);
+        let (flen, n2) = decode_varint(&auth_frame[n1..]).unwrap();
+        let hdrs = decode_qpack_header_block(&auth_frame[n1 + n2..n1 + n2 + flen as usize]).unwrap();
+        assert!(hdrs.iter().any(|(k, v)| k == ":path" && v == "/auth"));
+        assert!(hdrs.iter().any(|(k, v)| k == ":authority" && v == "hysteria"));
+        let parsed = parse_h3_auth_request_headers(&hdrs).unwrap();
+        assert_eq!(parsed.auth, "secret");
+        assert_eq!(parsed.cc_rx_bps, 12_500_000);
+
+        let ctrl_settings = encode_h3_control_settings(true).unwrap();
+        // `[0x00 stream_type][0x04 SETTINGS][0x04 len][0x01, 0x00, 0x07, 0x00]` — no 0x33!
+        assert_eq!(ctrl_settings, vec![0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00]);
     }
 
     struct Hy2TestDispatcher;
@@ -3550,5 +3264,51 @@ mod tests {
 
         cli_env.transient_storage().clear_and_close().await;
         listener.close().await.unwrap();
+    }
+
+    #[test]
+    fn hysteria2_handles_own_security_defrag_order_and_nonzero_pkt_id() {
+        assert!(Hysteria2Transport.handles_own_security());
+
+        let counter = AtomicU16::new(u16::MAX);
+        assert_eq!(next_nonzero_pkt_id(&counter), u16::MAX);
+        assert_eq!(next_nonzero_pkt_id(&counter), 1); // skips 0 cleanly!
+
+        let mut defrag = Hy2UdpDefragmenter::new(8, Duration::from_secs(10));
+        // Fragmented packet (`frag_count > 1`) with `pkt_id == 0` must be rejected!
+        assert!(defrag
+            .feed(Hy2UdpMessage {
+                session_id: 1,
+                pkt_id: 0,
+                frag_id: 0,
+                frag_count: 2,
+                addr: "1.1.1.1:53".into(),
+                data: b"bad".to_vec(),
+            })
+            .is_none());
+        // Completing a fragmented packet must also remove its key from `order` (`REV-P2-08`)!
+        assert!(defrag
+            .feed(Hy2UdpMessage {
+                session_id: 1,
+                pkt_id: 7,
+                frag_id: 0,
+                frag_count: 2,
+                addr: "1.1.1.1:53".into(),
+                data: b"ab".to_vec(),
+            })
+            .is_none());
+        let completed = defrag
+            .feed(Hy2UdpMessage {
+                session_id: 1,
+                pkt_id: 7,
+                frag_id: 1,
+                frag_count: 2,
+                addr: "1.1.1.1:53".into(),
+                data: b"cd".to_vec(),
+            })
+            .unwrap();
+        assert_eq!(completed.2, b"abcd");
+        assert!(defrag.order.is_empty());
+        assert!(defrag.entries.is_empty());
     }
 }

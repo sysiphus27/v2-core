@@ -15,7 +15,6 @@ v2ray-proto.workspace = true
 
 aes.workspace = true
 aes-gcm.workspace = true
-arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 cipher.workspace = true

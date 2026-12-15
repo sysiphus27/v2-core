@@ -1,4 +1,4 @@
-use crate::mux::MuxServer;
+use crate::mux::InboundMuxServer;
 use crate::packet_addr::StatCounterStream;
 use crate::{
     ATTR_SNIFF_ENABLED, ATTR_SNIFF_METADATA_ONLY, ATTR_SNIFF_OVERRIDE,
@@ -15,10 +15,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     pipe, Address, ConnectionMeta, Destination, InboundSessionInfo, IoBuffer, MultiBuffer, Network,
@@ -145,6 +146,51 @@ fn normalize_receiver_stream_config(rc: &ReceiverConfig) -> Option<StreamConfig>
         sock.receive_original_dest_address = true;
     }
     sc
+}
+
+#[inline]
+fn is_unix_domain_listen_addr(addr: &Address) -> bool {
+    addr.as_domain()
+        .is_some_and(|d| d.starts_with('/') || d.starts_with('@'))
+}
+
+#[inline]
+fn is_domainsocket_stream_config(sc: Option<&StreamConfig>) -> bool {
+    let proto = v2ray_transport::internet::effective_protocol_name(sc);
+    matches!(
+        v2ray_proto::strip_type_url(proto),
+        "domainsocket" | "uds" | "unix" | "v2ray.core.transport.internet.domainsocket.Config"
+    )
+}
+
+fn ensure_domainsocket_stream_config(sc: Option<&StreamConfig>) -> Option<StreamConfig> {
+    let proto = v2ray_transport::internet::effective_protocol_name(sc);
+    let is_default_tcp = matches!(
+        v2ray_proto::strip_type_url(proto),
+        "" | "tcp" | "v2ray.core.transport.internet.tcp.Config"
+    );
+    if is_default_tcp {
+        let mut updated = sc.cloned().unwrap_or_default();
+        updated.protocol_name = "domainsocket".to_owned();
+        Some(updated)
+    } else {
+        sc.cloned()
+    }
+}
+
+fn normalize_ip_listen_addr(addr: Address) -> V2Result<Address> {
+    if addr.as_ip().is_some() {
+        return Ok(addr);
+    }
+    if addr
+        .as_domain()
+        .is_some_and(|d| d.eq_ignore_ascii_case("localhost"))
+    {
+        return Ok(Address::localhost_v4());
+    }
+    Err(V2Error::config(format!(
+        "domain address `{addr}` is not allowed for TCP/UDP listening"
+    )))
 }
 
 // ============================================================================
@@ -360,9 +406,17 @@ impl InboundWorker for StreamWorker {
             return Ok(());
         }
 
-        let bind_addr = Destination::new(self.network, self.address.clone(), self.port);
-        let tproxy_mode = self
-            .stream_settings
+        let is_unix = self.network == Network::Unix || is_unix_domain_listen_addr(&self.address);
+        let eff_network = if is_unix { Network::Unix } else { self.network };
+        let eff_port = if is_unix { 0 } else { self.port };
+        let bind_addr = Destination::new(eff_network, self.address.clone(), eff_port);
+        let effective_stream_settings = if is_unix {
+            ensure_domainsocket_stream_config(self.stream_settings.as_ref())
+        } else {
+            self.stream_settings.clone()
+        };
+
+        let tproxy_mode = effective_stream_settings
             .as_ref()
             .and_then(|s| s.socket_settings.as_ref())
             .and_then(|sock| TProxyMode::try_from(sock.tproxy).ok())
@@ -370,8 +424,8 @@ impl InboundWorker for StreamWorker {
 
         let tag = Arc::clone(&self.tag);
         let address = self.address.clone();
-        let port = self.port;
-        let network = self.network;
+        let port = eff_port;
+        let network = eff_network;
         let recv_orig_dest = self.recv_orig_dest;
         let sock_mark = self.sock_mark;
         let sniffing = self.sniffing.clone();
@@ -416,16 +470,20 @@ impl InboundWorker for StreamWorker {
 
                 let proxy_c = Arc::clone(&proxy);
                 let disp_c = Arc::clone(&dispatcher);
+                let tag_c = Arc::clone(&tag);
                 tokio::spawn(async move {
-                    let _ = proxy_c
+                    if let Err(e) = proxy_c
                         .process(ctx, network, counted_stream, meta, disp_c)
-                        .await;
+                        .await
+                    {
+                        tracing::debug!(inbound_tag = %tag_c, error = %e, "inbound connection ended with error");
+                    }
                 });
             });
 
         let listener = v2ray_transport::internet::listen_stream(
             bind_addr,
-            self.stream_settings.as_ref(),
+            effective_stream_settings.as_ref(),
             &self.transport_env,
             &self.instance,
             on_conn,
@@ -446,6 +504,57 @@ impl InboundWorker for StreamWorker {
     }
 }
 
+/// Race-free one-shot readiness barrier pairing `OnceLock` with `tokio::sync::Notify` (`REV-P0-09`),
+/// ensuring early UDP datagrams arriving before `listen_datagram` returns never drop their reply handle.
+struct PacketConnReady {
+    cell: OnceLock<Arc<dyn PacketConn>>,
+    notify: Notify,
+    aborted: AtomicBool,
+}
+
+impl PacketConnReady {
+    fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+            notify: Notify::new(),
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn set(&self, pc: Arc<dyn PacketConn>) {
+        let _ = self.cell.set(pc);
+        self.notify.notify_waiters();
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn get(&self, cancel: &CancellationToken) -> Option<Arc<dyn PacketConn>> {
+        if let Some(pc) = self.cell.get() {
+            return Some(Arc::clone(pc));
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter BEFORE checking `cell` and `aborted` to prevent lost wakeups.
+            notified.as_mut().enable();
+            if let Some(pc) = self.cell.get() {
+                return Some(Arc::clone(pc));
+            }
+            if self.aborted.load(Ordering::Acquire) || cancel.is_cancelled() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = notified => {}
+            }
+        }
+    }
+}
+
 pub struct UdpWorker {
     address: Address,
     port: u16,
@@ -463,7 +572,7 @@ pub struct UdpWorker {
     next_gen: Arc<AtomicU64>,
     cleaner_running: Arc<AtomicBool>,
     listener: tokio::sync::Mutex<Option<BoxedTransportListener>>,
-    packet_conn_holder: Arc<RwLock<Option<Arc<dyn PacketConn>>>>,
+    packet_conn_ready: Arc<Mutex<Option<Arc<PacketConnReady>>>>,
     cancel: CancellationToken,
 }
 
@@ -538,7 +647,9 @@ impl InboundWorker for UdpWorker {
         let active_conns = Arc::clone(&self.active_conns);
         let next_gen = Arc::clone(&self.next_gen);
         let cleaner_running = Arc::clone(&self.cleaner_running);
-        let pc_holder = Arc::clone(&self.packet_conn_holder);
+        let pc_ready = Arc::new(PacketConnReady::new());
+        *self.packet_conn_ready.lock() = Some(Arc::clone(&pc_ready));
+        let pc_ready_cb = Arc::clone(&pc_ready);
         let tag = Arc::clone(&self.tag);
         let address = self.address.clone();
         let port = self.port;
@@ -552,10 +663,6 @@ impl InboundWorker for UdpWorker {
 
         let on_packet: OnInboundDatagram = Arc::new(
             move |payload: Vec<u8>, src: SocketAddr, orig_dst: Option<Destination>| {
-                let Some(packet_conn) = pc_holder.read().clone() else {
-                    return;
-                };
-
                 let orig_sa = orig_dst.as_ref().and_then(Destination::to_socket_addr);
                 let key = UdpConnKey {
                     src,
@@ -631,7 +738,7 @@ impl InboundWorker for UdpWorker {
                     }
 
                     let mut ctx = SessionContext::new();
-                    ctx.cancel = sess_cancel;
+                    ctx.cancel = sess_cancel.clone();
                     ctx.sockopt.mark = sock_mark;
                     if let Some(od) = &orig_dst {
                         ctx.outbound = Some(OutboundSessionInfo::new(od.clone()));
@@ -649,22 +756,28 @@ impl InboundWorker for UdpWorker {
                         ..ConnectionMeta::default()
                     };
 
-                    let stream = UdpSessionStream {
-                        rx,
-                        pending_read: MultiBuffer::new(),
-                        chunk_idx: 0,
-                        packet_conn,
-                        src_dest: Destination::from_socket_addr(Network::Udp, src),
-                        last_seen_sec: last_seen,
-                        uplink_counter: uplink.clone(),
-                        downlink_counter: downlink.clone(),
-                        pending_write: Mutex::new(None),
-                    };
-
+                    let pc_wait = Arc::clone(&pc_ready_cb);
+                    let uplink_c = uplink.clone();
+                    let downlink_c = downlink.clone();
                     let proxy_c = Arc::clone(&proxy);
                     let disp_c = Arc::clone(&dispatcher);
                     let map_c = Arc::clone(&active_conns);
                     tokio::spawn(async move {
+                        let Some(packet_conn) = pc_wait.get(&sess_cancel).await else {
+                            Self::remove_session_if_gen(&map_c, &key, my_gen);
+                            return;
+                        };
+                        let stream = UdpSessionStream {
+                            rx,
+                            pending_read: MultiBuffer::new(),
+                            chunk_idx: 0,
+                            packet_conn,
+                            src_dest: Destination::from_socket_addr(Network::Udp, src),
+                            last_seen_sec: last_seen,
+                            uplink_counter: uplink_c,
+                            downlink_counter: downlink_c,
+                            pending_write: Mutex::new(None),
+                        };
                         let _ = proxy_c
                             .process(ctx, Network::Udp, Box::new(stream), meta, disp_c)
                             .await;
@@ -674,28 +787,38 @@ impl InboundWorker for UdpWorker {
             },
         );
 
-        let (listener, packet_conn) = v2ray_transport::internet::listen_datagram(
+        let (listener, packet_conn) = match v2ray_transport::internet::listen_datagram(
             bind_sa,
             self.stream_settings.as_ref(),
             &self.transport_env,
             &self.instance,
             on_packet,
         )
-        .await?;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                pc_ready.abort();
+                *self.packet_conn_ready.lock() = None;
+                return Err(e);
+            }
+        };
 
-        *self.packet_conn_holder.write() = Some(packet_conn);
+        pc_ready.set(packet_conn);
         *guard = Some(listener);
         Ok(())
     }
 
     async fn close(&self) -> V2Result<()> {
         self.cancel.cancel();
+        if let Some(ready) = self.packet_conn_ready.lock().take() {
+            ready.abort();
+        }
         for item in self.active_conns.iter() {
             item.value().tx.close();
             item.value().cancel.cancel();
         }
         self.active_conns.clear();
-        *self.packet_conn_holder.write() = None;
 
         let listener = self.listener.lock().await.take();
         if let Some(l) = listener {
@@ -713,7 +836,7 @@ pub struct AlwaysOnInboundHandler {
     tag: Arc<str>,
     proxy: Arc<dyn InboundProxy>,
     workers: Vec<Arc<dyn InboundWorker>>,
-    mux_server: Arc<MuxServer>,
+    mux_server: Arc<InboundMuxServer>,
     cancel: CancellationToken,
 }
 
@@ -731,7 +854,7 @@ impl AlwaysOnInboundHandler {
         let proxy = reg.build_inbound_proxy(proxy_any, proxy_env.clone(), instance.clone())?;
 
         let cancel = CancellationToken::new();
-        let mux_server = Arc::new(MuxServer::new(instance.clone(), cancel.child_token()));
+        let mux_server = Arc::new(InboundMuxServer::new(instance.clone(), cancel.child_token()));
         let mux_dispatcher: Arc<dyn Dispatcher> = Arc::clone(&mux_server) as _;
 
         let (uplink_counter, downlink_counter) = resolve_inbound_counters(&instance, &tag);
@@ -751,59 +874,20 @@ impl AlwaysOnInboundHandler {
         let supported = proxy.supported_networks();
         let mut workers: Vec<Arc<dyn InboundWorker>> = Vec::new();
 
-        if let Some(pr) = &receiver_cfg.port_range {
-            if pr.from > pr.to || pr.to > 65535 {
+        let is_unix_path = is_unix_domain_listen_addr(&listen_addr);
+        let is_unix = is_unix_path
+            || (receiver_cfg.port_range.is_none()
+                && (supported.contains(&Network::Unix)
+                    || is_domainsocket_stream_config(stream_settings.as_ref())));
+
+        if is_unix {
+            if !supported.contains(&Network::Unix)
+                && !(is_unix_path && supported.contains(&Network::Tcp))
+            {
                 return Err(V2Error::config(format!(
-                    "invalid inbound port range {}..={}",
-                    pr.from, pr.to
+                    "inbound `{tag}` proxy does not support Unix domain socket listening"
                 )));
             }
-            for port_u32 in pr.from..=pr.to {
-                let port = port_u32 as u16;
-                if supported.contains(&Network::Tcp) {
-                    workers.push(Arc::new(StreamWorker {
-                        network: Network::Tcp,
-                        address: listen_addr.clone(),
-                        port,
-                        tag: Arc::clone(&tag),
-                        proxy: Arc::clone(&proxy),
-                        stream_settings: stream_settings.clone(),
-                        recv_orig_dest: receiver_cfg.receive_original_destination,
-                        sock_mark,
-                        sniffing: sniffing.clone(),
-                        uplink_counter: uplink_counter.clone(),
-                        downlink_counter: downlink_counter.clone(),
-                        mux_dispatcher: Arc::clone(&mux_dispatcher),
-                        transport_env: transport_env.clone(),
-                        instance: instance.clone(),
-                        listener: tokio::sync::Mutex::new(None),
-                        cancel: cancel.child_token(),
-                    }));
-                }
-                if supported.contains(&Network::Udp) {
-                    workers.push(Arc::new(UdpWorker {
-                        address: listen_addr.clone(),
-                        port,
-                        tag: Arc::clone(&tag),
-                        proxy: Arc::clone(&proxy),
-                        stream_settings: stream_settings.clone(),
-                        sock_mark,
-                        sniffing: sniffing.clone(),
-                        uplink_counter: uplink_counter.clone(),
-                        downlink_counter: downlink_counter.clone(),
-                        mux_dispatcher: Arc::clone(&mux_dispatcher),
-                        transport_env: transport_env.clone(),
-                        instance: instance.clone(),
-                        active_conns: Arc::new(DashMap::with_capacity(16)),
-                        next_gen: Arc::new(AtomicU64::new(1)),
-                        cleaner_running: Arc::new(AtomicBool::new(false)),
-                        listener: tokio::sync::Mutex::new(None),
-                        packet_conn_holder: Arc::new(RwLock::new(None)),
-                        cancel: cancel.child_token(),
-                    }));
-                }
-            }
-        } else if supported.contains(&Network::Unix) {
             workers.push(Arc::new(StreamWorker {
                 network: Network::Unix,
                 address: listen_addr,
@@ -822,6 +906,59 @@ impl AlwaysOnInboundHandler {
                 listener: tokio::sync::Mutex::new(None),
                 cancel: cancel.child_token(),
             }));
+        } else if let Some(pr) = &receiver_cfg.port_range {
+            if pr.from > pr.to || pr.to > 65535 {
+                return Err(V2Error::config(format!(
+                    "invalid inbound port range {}..={}",
+                    pr.from, pr.to
+                )));
+            }
+            let ip_listen_addr = normalize_ip_listen_addr(listen_addr)?;
+            for port_u32 in pr.from..=pr.to {
+                let port = port_u32 as u16;
+                if supported.contains(&Network::Tcp) {
+                    workers.push(Arc::new(StreamWorker {
+                        network: Network::Tcp,
+                        address: ip_listen_addr.clone(),
+                        port,
+                        tag: Arc::clone(&tag),
+                        proxy: Arc::clone(&proxy),
+                        stream_settings: stream_settings.clone(),
+                        recv_orig_dest: receiver_cfg.receive_original_destination,
+                        sock_mark,
+                        sniffing: sniffing.clone(),
+                        uplink_counter: uplink_counter.clone(),
+                        downlink_counter: downlink_counter.clone(),
+                        mux_dispatcher: Arc::clone(&mux_dispatcher),
+                        transport_env: transport_env.clone(),
+                        instance: instance.clone(),
+                        listener: tokio::sync::Mutex::new(None),
+                        cancel: cancel.child_token(),
+                    }));
+                }
+                if supported.contains(&Network::Udp) {
+                    workers.push(Arc::new(UdpWorker {
+                        address: ip_listen_addr.clone(),
+                        port,
+                        tag: Arc::clone(&tag),
+                        proxy: Arc::clone(&proxy),
+                        stream_settings: stream_settings.clone(),
+                        sock_mark,
+                        sniffing: sniffing.clone(),
+                        uplink_counter: uplink_counter.clone(),
+                        downlink_counter: downlink_counter.clone(),
+                        mux_dispatcher: Arc::clone(&mux_dispatcher),
+                        transport_env: transport_env.clone(),
+                        instance: instance.clone(),
+                        active_conns: Arc::new(DashMap::with_capacity(16)),
+                        next_gen: Arc::new(AtomicU64::new(1)),
+                        cleaner_running: Arc::new(AtomicBool::new(false)),
+                        listener: tokio::sync::Mutex::new(None),
+                        packet_conn_ready: Arc::new(Mutex::new(None)),
+                        cancel: cancel.child_token(),
+                    }));
+                }
+            }
         }
 
         Ok(Self {
@@ -987,7 +1124,7 @@ pub struct DynamicInboundHandler {
     proxy_settings: Any,
     proxy_env: ProxyEnv,
     instance: InstanceHandle,
-    mux_server: Arc<MuxServer>,
+    mux_server: Arc<InboundMuxServer>,
     active_state: Arc<RwLock<(Vec<Arc<dyn InboundWorker>>, Instant)>>,
     draining_batches: Arc<tokio::sync::Mutex<Vec<ActivePortBatch>>>,
     cancel: CancellationToken,
@@ -1023,7 +1160,7 @@ impl DynamicInboundHandler {
         let pool = DynamicPortPool::new((pr.from as u16)..=(pr.to as u16), concurrency)?;
 
         let listen_addr = match &receiver_cfg.listen {
-            Some(pb) => Address::from_proto(pb)?,
+            Some(pb) => normalize_ip_listen_addr(Address::from_proto(pb)?)?,
             None => Address::any_v4(),
         };
         let stream_settings = normalize_receiver_stream_config(receiver_cfg);
@@ -1033,7 +1170,7 @@ impl DynamicInboundHandler {
             .map_or(0, |sock| sock.mark);
         let sniffing = effective_sniffing_config(receiver_cfg);
         let cancel = CancellationToken::new();
-        let mux_server = Arc::new(MuxServer::new(instance.clone(), cancel.child_token()));
+        let mux_server = Arc::new(InboundMuxServer::new(instance.clone(), cancel.child_token()));
 
         Ok(Self {
             tag,
@@ -1129,7 +1266,7 @@ impl DynamicInboundHandler {
                     next_gen: Arc::new(AtomicU64::new(1)),
                     cleaner_running: Arc::new(AtomicBool::new(false)),
                     listener: tokio::sync::Mutex::new(None),
-                    packet_conn_holder: Arc::new(RwLock::new(None)),
+                    packet_conn_ready: Arc::new(Mutex::new(None)),
                     cancel: self.cancel.child_token(),
                 });
                 if w.start().await.is_err() {
@@ -1530,5 +1667,287 @@ mod tests {
         // Now generation 2 exits normally -> removed cleanly.
         assert!(UdpWorker::remove_session_if_gen(&map, &key, 2));
         assert!(map.is_empty());
+    }
+
+    struct EchoInboundProxy {
+        networks: &'static [Network],
+    }
+
+    #[async_trait]
+    impl InboundProxy for EchoInboundProxy {
+        fn supported_networks(&self) -> &'static [Network] {
+            self.networks
+        }
+
+        async fn process(
+            &self,
+            _ctx: SessionContext,
+            _network: Network,
+            mut conn: BoxedTransportStream,
+            _meta: ConnectionMeta,
+            _dispatcher: Arc<dyn Dispatcher>,
+        ) -> V2Result<()> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 256];
+            let n = conn.read(&mut buf).await?;
+            if n > 0 {
+                conn.write_all(&buf[..n]).await?;
+                conn.flush().await?;
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingPacketConn {
+        sent: Arc<Mutex<Vec<(Vec<u8>, Destination)>>>,
+        sent_notify: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl PacketConn for RecordingPacketConn {
+        async fn send_to(&self, payload: &[u8], dest: &Destination) -> V2Result<usize> {
+            self.sent.lock().push((payload.to_vec(), dest.clone()));
+            self.sent_notify.notify_waiters();
+            Ok(payload.len())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> V2Result<(usize, Destination)> {
+            Err(V2Error::Unsupported("not used".into()))
+        }
+
+        fn local_addr(&self) -> Option<SocketAddr> {
+            Some("127.0.0.1:9999".parse().unwrap())
+        }
+    }
+
+    struct EarlyPacketUdpTransport {
+        sent: Arc<Mutex<Vec<(Vec<u8>, Destination)>>>,
+        sent_notify: Arc<Notify>,
+    }
+
+    struct NoopListener;
+
+    #[async_trait]
+    impl v2ray_core::TransportListener for NoopListener {
+        async fn close(&self) -> V2Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl v2ray_core::TransportPlugin for EarlyPacketUdpTransport {
+        fn protocol_name(&self) -> &'static str {
+            "udp"
+        }
+
+        async fn dial_stream(
+            &self,
+            _ctx: &SessionContext,
+            _dest: Destination,
+            _stream_config: Option<&StreamConfig>,
+            _env: &TransportEnv,
+            _instance: &InstanceHandle,
+        ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
+            Err(V2Error::Unsupported("not used".into()))
+        }
+
+        async fn listen_stream(
+            &self,
+            _bind_addr: Destination,
+            _stream_config: Option<&StreamConfig>,
+            _env: &TransportEnv,
+            _instance: &InstanceHandle,
+            _on_conn: OnInboundConnection,
+        ) -> V2Result<BoxedTransportListener> {
+            Err(V2Error::Unsupported("not used".into()))
+        }
+
+        async fn listen_datagram(
+            &self,
+            _bind_addr: SocketAddr,
+            _stream_config: Option<&StreamConfig>,
+            _env: &TransportEnv,
+            _instance: &InstanceHandle,
+            on_packet: OnInboundDatagram,
+        ) -> V2Result<(BoxedTransportListener, Arc<dyn PacketConn>)> {
+            // Fire an early inbound datagram SYNCHRONOUSLY BEFORE returning `(listener, packet_conn)`!
+            // With `REV-P0-09` fixed, this packet MUST NOT be dropped and its reply MUST reach `packet_conn`!
+            on_packet(
+                b"early-bird-udp".to_vec(),
+                "127.0.0.1:45678".parse().unwrap(),
+                None,
+            );
+            tokio::task::yield_now().await;
+            let pc: Arc<dyn PacketConn> = Arc::new(RecordingPacketConn {
+                sent: Arc::clone(&self.sent),
+                sent_notify: Arc::clone(&self.sent_notify),
+            });
+            Ok((Box::new(NoopListener), pc))
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_worker_early_packet_before_listen_datagram_returns_never_drops_reply() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent_notify = Arc::new(Notify::new());
+
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        reg.register_transport(
+            Arc::new(EarlyPacketUdpTransport {
+                sent: Arc::clone(&sent),
+                sent_notify: Arc::clone(&sent_notify),
+            }),
+            &[],
+        );
+        reg.register_inbound_proxy("test.EchoUdpInbound", |_, _, _| {
+            Ok(Arc::new(EchoInboundProxy {
+                networks: &[Network::Udp],
+            }))
+        });
+
+        let inst = v2ray_core::Instance::new(
+            v2ray_proto::v2ray::core::Config::default(),
+            Arc::new(reg),
+        )
+        .await
+        .unwrap();
+        let handle = inst.handle();
+
+        let receiver_cfg = ReceiverConfig {
+            listen: Some(Address::localhost_v4().to_proto()),
+            port_range: Some(v2ray_proto::v2ray::core::common::net::PortRange {
+                from: 19999,
+                to: 19999,
+            }),
+            ..ReceiverConfig::default()
+        };
+        let proxy_any = Any {
+            type_url: "test.EchoUdpInbound".to_owned(),
+            value: Vec::new(),
+        };
+        let handler = AlwaysOnInboundHandler::build(
+            Arc::from("udp-early"),
+            &receiver_cfg,
+            &proxy_any,
+            handle.proxy_environment("iudp-early").unwrap(),
+            handle.clone(),
+        )
+        .unwrap();
+
+        handler.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !sent.lock().is_empty() {
+                    break;
+                }
+                sent_notify.notified().await;
+            }
+        })
+        .await
+        .expect("early UDP packet reply must be delivered");
+
+        let replies = sent.lock().clone();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, b"early-bird-udp");
+        assert_eq!(
+            replies[0].1.to_socket_addr(),
+            Some("127.0.0.1:45678".parse().unwrap())
+        );
+        handler.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unix_domain_socket_inbound_binds_filesystem_and_abstract_without_explicit_stream_settings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        v2ray_transport::register(&mut reg);
+        reg.register_inbound_proxy("test.EchoUnixInbound", |_, _, _| {
+            Ok(Arc::new(EchoInboundProxy {
+                networks: &[Network::Tcp, Network::Unix],
+            }))
+        });
+
+        let inst = v2ray_core::Instance::new(
+            v2ray_proto::v2ray::core::Config::default(),
+            Arc::new(reg),
+        )
+        .await
+        .unwrap();
+        let handle = inst.handle();
+
+        // 1. Filesystem Unix socket (`/tmp/...`) with `stream_settings: None` and `port_range: None`
+        let fs_sock_path = format!(
+            "/tmp/v2core_proxyman_uds_test_{}_{}.sock",
+            std::process::id(),
+            rand::thread_rng().gen::<u32>()
+        );
+        let receiver_fs = ReceiverConfig {
+            listen: Some(Address::parse(&fs_sock_path).to_proto()),
+            port_range: None,
+            stream_settings: None,
+            ..ReceiverConfig::default()
+        };
+        let proxy_any = Any {
+            type_url: "test.EchoUnixInbound".to_owned(),
+            value: Vec::new(),
+        };
+        let handler_fs = AlwaysOnInboundHandler::build(
+            Arc::from("uds-fs"),
+            &receiver_fs,
+            &proxy_any,
+            handle.proxy_environment("iuds-fs").unwrap(),
+            handle.clone(),
+        )
+        .unwrap();
+        handler_fs.start().await.unwrap();
+
+        let mut cli = tokio::net::UnixStream::connect(&fs_sock_path).await.unwrap();
+        cli.write_all(b"unix-fs-ok").await.unwrap();
+        let mut resp = [0u8; 10];
+        cli.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"unix-fs-ok");
+        handler_fs.close().await.unwrap();
+
+        // 2. Linux abstract Unix socket (`@...`) with `stream_settings: None`
+        let abs_name = format!(
+            "@v2core_proxyman_abs_{}_{}",
+            std::process::id(),
+            rand::thread_rng().gen::<u32>()
+        );
+        let receiver_abs = ReceiverConfig {
+            listen: Some(Address::parse(&abs_name).to_proto()),
+            port_range: None,
+            stream_settings: None,
+            ..ReceiverConfig::default()
+        };
+        let handler_abs = AlwaysOnInboundHandler::build(
+            Arc::from("uds-abs"),
+            &receiver_abs,
+            &proxy_any,
+            handle.proxy_environment("iuds-abs").unwrap(),
+            handle.clone(),
+        )
+        .unwrap();
+        handler_abs.start().await.unwrap();
+
+        let abs_dest = Destination::new(Network::Unix, Address::parse(&abs_name), 0);
+        let (mut abs_cli, _) = v2ray_transport::internet::dial_stream(
+            &SessionContext::new(),
+            abs_dest,
+            None,
+            &TransportEnv::standalone(),
+            &handle,
+        )
+        .await
+        .unwrap();
+        abs_cli.write_all(b"unix-abs-ok").await.unwrap();
+        let mut abs_resp = [0u8; 11];
+        abs_cli.read_exact(&mut abs_resp).await.unwrap();
+        assert_eq!(&abs_resp, b"unix-abs-ok");
+        handler_abs.close().await.unwrap();
     }
 }

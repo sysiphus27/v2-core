@@ -4,10 +4,10 @@ use parking_lot::Mutex;
 use prost::Message;
 use prost_types::Any;
 use rand::Rng;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use v2ray_common::{
@@ -46,13 +46,96 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Probe an outbound handler by performing an HTTP HEAD/GET over `OutboundHandler::dispatch`
-/// (supports plain `http://` directly and TCP/TLS reachability fallback for `https://`).
+fn default_observatory_tls_config() -> Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("valid default TLS versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    }))
+}
+
+async fn send_http_probe_and_verify<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    method: &str,
+    path_and_query: &str,
+    host_header: &str,
+) -> Result<u16, String> {
+    let req = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: v2-core/5.57.2\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("failed to write HTTP probe request: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush HTTP probe request: {e}"))?;
+
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("failed to read HTTP probe response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        resp_buf.extend_from_slice(&tmp[..n]);
+        if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") || resp_buf.len() >= 8192 {
+            break;
+        }
+    }
+
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Response::new(&mut headers);
+    match parsed.parse(&resp_buf) {
+        Ok(httparse::Status::Complete(_)) | Ok(httparse::Status::Partial) => {
+            if let Some(code) = parsed.code {
+                if (100..=599).contains(&code) {
+                    return Ok(code);
+                }
+                return Err(format!("invalid HTTP status code {code}"));
+            }
+            Err("incomplete HTTP probe response status line".to_owned())
+        }
+        Err(e) => Err(format!("invalid HTTP probe response: {e}")),
+    }
+}
+
+/// Probe an outbound handler by performing a real pure-Rust TLS handshake (for `https://`)
+/// and real HTTP/1.1 `GET`/`HEAD` request & status verification over `OutboundHandler::dispatch`.
 async fn probe_outbound_rtt(
     handle: &InstanceHandle,
     outbound_tag: &str,
     probe_url: &str,
     timeout: Duration,
+) -> Result<Duration, String> {
+    probe_outbound_rtt_with_tls(
+        handle,
+        outbound_tag,
+        probe_url,
+        timeout,
+        default_observatory_tls_config(),
+    )
+    .await
+}
+
+async fn probe_outbound_rtt_with_tls(
+    handle: &InstanceHandle,
+    outbound_tag: &str,
+    probe_url: &str,
+    timeout: Duration,
+    tls_cfg: Arc<rustls::ClientConfig>,
 ) -> Result<Duration, String> {
     let om = handle
         .get_feature::<dyn OutboundManager>()
@@ -64,16 +147,30 @@ async fn probe_outbound_rtt(
     let parsed = Url::parse(probe_url).map_err(|e| format!("invalid probe URL: {e}"))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| "probe URL missing host".to_owned())?;
+        .ok_or_else(|| "probe URL missing host".to_owned())?
+        .to_owned();
     let is_https = parsed.scheme().eq_ignore_ascii_case("https");
-    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
-    let path = if parsed.path().is_empty() {
-        "/"
+    if !is_https && !parsed.scheme().eq_ignore_ascii_case("http") {
+        return Err(format!("unsupported probe URL scheme `{}`", parsed.scheme()));
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    let port = parsed.port().unwrap_or(default_port);
+    let mut path_and_query = if parsed.path().is_empty() {
+        "/".to_owned()
     } else {
-        parsed.path()
+        parsed.path().to_owned()
+    };
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+    let host_header = if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
     };
 
-    let dest = Destination::tcp(Address::parse(host), port);
+    let dest = Destination::tcp(Address::parse(&host), port);
     let mut ctx = SessionContext::new();
     ctx.inbound = Some(InboundSessionInfo::new("observatory"));
     ctx.outbound = Some(OutboundSessionInfo::new(dest));
@@ -86,38 +183,21 @@ async fn probe_outbound_rtt(
     let probe_io = async {
         let mut stream = LinkAsyncStream::new(client_link);
         if is_https {
-            // Without pulling an extra HTTP client stack on top of rustls here, send a minimal
-            // TLS ClientHello record header or HTTP probe? Wait: sending a minimal HTTP HEAD on
-            // `http://` verifies HTTP status, while for `https://` we verify TCP/proxy tunnel
-            // establishment by sending a minimal TLS 1.2 ClientHello probe and reading the
-            // ServerHello record header (`0x16 0x03`)!
-            let hello = build_minimal_tls_client_hello(host);
-            stream
-                .write_all(&hello)
+            let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+                .map_err(|e| format!("invalid TLS SNI `{host}`: {e}"))?;
+            let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+            let mut tls_stream = connector
+                .connect(server_name, stream)
                 .await
-                .map_err(|e| e.to_string())?;
-            let mut hdr = [0u8; 2];
-            stream
-                .read_exact(&mut hdr)
-                .await
-                .map_err(|e| e.to_string())?;
-            if hdr[0] != 0x16 && hdr[0] != 0x15 {
-                return Err(format!("unexpected TLS record type {:#x}", hdr[0]));
-            }
+                .map_err(|e| format!("TLS handshake failed: {e}"))?;
+            let _status =
+                send_http_probe_and_verify(&mut tls_stream, "GET", &path_and_query, &host_header)
+                    .await?;
             Ok(start.elapsed())
         } else {
-            let req = format!(
-                "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: v2-core/5.57.2\r\nConnection: close\r\n\r\n"
-            );
-            stream
-                .write_all(req.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut resp = [0u8; 64];
-            let n = stream.read(&mut resp).await.map_err(|e| e.to_string())?;
-            if n < 12 || !resp[..n].starts_with(b"HTTP/1.") {
-                return Err("invalid HTTP probe response".to_owned());
-            }
+            let _status =
+                send_http_probe_and_verify(&mut stream, "HEAD", &path_and_query, &host_header)
+                    .await?;
             Ok(start.elapsed())
         }
     };
@@ -130,46 +210,6 @@ async fn probe_outbound_rtt(
     res
 }
 
-fn build_minimal_tls_client_hello(sni: &str) -> Vec<u8> {
-    let sni_bytes = sni.as_bytes();
-    let mut ext = Vec::new();
-    if !sni_bytes.is_empty() && sni_bytes.len() <= 250 {
-        // server_name extension (0x0000)
-        let list_len = (sni_bytes.len() + 3) as u16;
-        let ext_len = list_len + 2;
-        ext.extend_from_slice(&0x0000u16.to_be_bytes());
-        ext.extend_from_slice(&ext_len.to_be_bytes());
-        ext.extend_from_slice(&list_len.to_be_bytes());
-        ext.push(0x00); // host_name
-        ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
-        ext.extend_from_slice(sni_bytes);
-    }
-
-    let mut body = Vec::with_capacity(64 + ext.len());
-    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
-    let mut rnd = [0u8; 32];
-    rand::thread_rng().fill(&mut rnd);
-    body.extend_from_slice(&rnd);
-    body.push(0x00); // session_id len = 0
-    // Cipher suites: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xc02b), TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xc02f)
-    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]);
-    body.extend_from_slice(&[0x01, 0x00]); // compression methods: null
-    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
-
-    let mut hs = Vec::with_capacity(4 + body.len());
-    hs.push(0x01); // ClientHello
-    let blen = body.len() as u32;
-    hs.extend_from_slice(&[(blen >> 16) as u8, (blen >> 8) as u8, blen as u8]);
-    hs.extend_from_slice(&body);
-
-    let mut rec = Vec::with_capacity(5 + hs.len());
-    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
-    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
-    rec.extend_from_slice(&hs);
-    rec
-}
-
 async fn check_direct_connectivity(connectivity_url: &str, timeout: Duration) -> bool {
     if connectivity_url.is_empty() {
         return true;
@@ -180,10 +220,47 @@ async fn check_direct_connectivity(connectivity_url: &str, timeout: Duration) ->
     let Some(host) = parsed.host_str() else {
         return true;
     };
-    let port = parsed
-        .port()
-        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-    tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
+    let host_owned = host.to_owned();
+    let path_and_query = match parsed.query() {
+        Some(q) => format!(
+            "{}?{q}",
+            if parsed.path().is_empty() {
+                "/"
+            } else {
+                parsed.path()
+            }
+        ),
+        None => {
+            if parsed.path().is_empty() {
+                "/".to_owned()
+            } else {
+                parsed.path().to_owned()
+            }
+        }
+    };
+
+    let check = async move {
+        let mut tcp = tokio::net::TcpStream::connect((host_owned.as_str(), port))
+            .await
+            .map_err(|e| e.to_string())?;
+        if is_https {
+            let server_name = rustls_pki_types::ServerName::try_from(host_owned.clone())
+                .map_err(|e| e.to_string())?;
+            let connector = tokio_rustls::TlsConnector::from(default_observatory_tls_config());
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            send_http_probe_and_verify(&mut tls, "GET", &path_and_query, &host_owned).await?;
+        } else {
+            send_http_probe_and_verify(&mut tcp, "HEAD", &path_and_query, &host_owned).await?;
+        }
+        Ok::<(), String>(())
+    };
+
+    tokio::time::timeout(timeout, check)
         .await
         .is_ok_and(|r| r.is_ok())
 }
@@ -239,6 +316,16 @@ impl BackgroundObserver {
             return;
         };
         let tags = om.select(&self.cfg.subject_selector);
+        // Prune outbounds that were removed from OutboundManager (`REV-P1-12`).
+        {
+            let active_set: HashSet<&str> = tags.iter().map(|t| t.as_ref()).collect();
+            let mut next: Vec<OutboundHealthStatus> = (**self.snapshot.load()).clone();
+            let before = next.len();
+            next.retain(|s| active_set.contains(s.outbound_tag.as_ref()));
+            if next.len() != before {
+                self.snapshot.store(Arc::new(next));
+            }
+        }
         let url = if self.cfg.probe_url.is_empty() {
             DEFAULT_BACKGROUND_PROBE_URL
         } else {
@@ -553,11 +640,45 @@ impl BurstObserver {
         self.snapshot.store(Arc::new(statuses));
     }
 
+    pub fn prune_removed_tags(&self, active_tags: &[Arc<str>]) {
+        let active_set: HashSet<&str> = active_tags.iter().map(|t| t.as_ref()).collect();
+        let now = Instant::now();
+        let now_ts = unix_now_secs();
+        let mut map = self.results.lock();
+        let before = map.len();
+        map.retain(|k, _| active_set.contains(k.as_ref()));
+        if map.len() != before {
+            let mut statuses = Vec::with_capacity(map.len());
+            for (k, ring) in map.iter() {
+                let stats = ring.statistics_at(now);
+                let alive = stats.all_count > stats.fail_count;
+                let delay_ms = if alive {
+                    (stats.average_ns / 1_000_000).max(1) as i64
+                } else {
+                    99_999_999
+                };
+                statuses.push(OutboundHealthStatus {
+                    outbound_tag: Arc::clone(k),
+                    alive,
+                    delay_ms,
+                    last_error_reason: None,
+                    last_try_time: now_ts,
+                    last_seen_time: if alive { now_ts } else { 0 },
+                    health_ping: Some(stats),
+                });
+            }
+            statuses.sort_by(|a, b| a.outbound_tag.cmp(&b.outbound_tag));
+            self.snapshot.store(Arc::new(statuses));
+        }
+    }
+
     async fn run_burst_round(self: &Arc<Self>) {
         let Some(om) = self.handle.get_feature::<dyn OutboundManager>() else {
             return;
         };
         let tags = om.select(&self.cfg.subject_selector);
+        // Prune removed outbounds from `BurstObserver` results & snapshot (`REV-P1-12`).
+        self.prune_removed_tags(&tags);
         let (_, _, timeout, dest, connectivity) = self.sampling_and_validity();
 
         let mut join_set = Vec::with_capacity(tags.len());
@@ -711,11 +832,8 @@ impl Observatory for MultiObservatory {
         }
         Ok(merged)
     }
-}
 
-#[async_trait]
-impl TaggedObservatoryRegistry for MultiObservatory {
-    async fn get_tagged_observation(&self, tag: &str) -> V2Result<Vec<OutboundHealthStatus>> {
+    async fn get_observation_for_tag(&self, tag: &str) -> V2Result<Vec<OutboundHealthStatus>> {
         if tag.is_empty() {
             return self.get_observation().await;
         }
@@ -724,6 +842,13 @@ impl TaggedObservatoryRegistry for MultiObservatory {
             .get(tag)
             .ok_or_else(|| V2Error::NotFound(format!("observatory tag `{tag}` not found")))?;
         obs.get_observation().await
+    }
+}
+
+#[async_trait]
+impl TaggedObservatoryRegistry for MultiObservatory {
+    async fn get_tagged_observation(&self, tag: &str) -> V2Result<Vec<OutboundHealthStatus>> {
+        self.get_observation_for_tag(tag).await
     }
 }
 
@@ -832,5 +957,167 @@ mod tests {
         // 3. Past validity window -> samples expire cleanly
         let expired = ring.statistics_at(base + Duration::from_secs(120));
         assert_eq!(expired.all_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_rev_p1_02_and_p1_12_tagged_observation_tls_alert_rejection_and_pruning() {
+        use dashmap::DashMap;
+        use v2ray_core::{Instance, OutboundHandler};
+        use v2ray_proto::v2ray::core::Config as MasterConfig;
+
+        struct MockOutboundMgr {
+            handlers: DashMap<String, Arc<dyn OutboundHandler>>,
+        }
+        #[async_trait]
+        impl Feature for MockOutboundMgr {
+            fn name(&self) -> &'static str {
+                "mock-om"
+            }
+        }
+        #[async_trait]
+        impl OutboundManager for MockOutboundMgr {
+            fn get_handler(&self, tag: &str) -> Option<Arc<dyn OutboundHandler>> {
+                self.handlers.get(tag).map(|r| Arc::clone(r.value()))
+            }
+            fn get_default_handler(&self) -> Option<Arc<dyn OutboundHandler>> {
+                None
+            }
+            async fn add_handler(&self, h: Arc<dyn OutboundHandler>) -> V2Result<()> {
+                self.handlers.insert(h.tag().to_owned(), h);
+                Ok(())
+            }
+            async fn remove_handler(&self, tag: &str) -> V2Result<()> {
+                self.handlers.remove(tag);
+                Ok(())
+            }
+            fn select(&self, _selectors: &[String]) -> Vec<Arc<str>> {
+                self.handlers
+                    .iter()
+                    .map(|e| Arc::from(e.key().as_str()))
+                    .collect()
+            }
+        }
+
+        // Handler that replies with a raw TLS Alert record (`0x15 0x03 0x03 ...`) — MUST fail!
+        struct TlsAlertOutbound;
+        #[async_trait]
+        impl OutboundHandler for TlsAlertOutbound {
+            fn tag(&self) -> &str {
+                "alert-out"
+            }
+            async fn start(&self) -> V2Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> V2Result<()> {
+                Ok(())
+            }
+            async fn dispatch(&self, _ctx: SessionContext, link: v2ray_common::Link) -> V2Result<()> {
+                let mut stream = LinkAsyncStream::new(link);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                // Send TLS fatal handshake_failure Alert (0x15)
+                let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).await;
+                Ok(())
+            }
+        }
+
+        // Handler that replies with HTTP 204 No Content
+        struct Http204Outbound;
+        #[async_trait]
+        impl OutboundHandler for Http204Outbound {
+            fn tag(&self) -> &str {
+                "ok-out"
+            }
+            async fn start(&self) -> V2Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> V2Result<()> {
+                Ok(())
+            }
+            async fn dispatch(&self, _ctx: SessionContext, link: v2ray_common::Link) -> V2Result<()> {
+                let mut stream = LinkAsyncStream::new(link);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+                Ok(())
+            }
+        }
+
+        let reg = Arc::new(ComponentRegistry::new());
+        let inst = Instance::new(MasterConfig::default(), reg).await.unwrap();
+        let om = Arc::new(MockOutboundMgr {
+            handlers: DashMap::new(),
+        });
+        om.add_handler(Arc::new(TlsAlertOutbound)).await.unwrap();
+        om.add_handler(Arc::new(Http204Outbound)).await.unwrap();
+        inst.handle()
+            .add_feature::<dyn OutboundManager>(Arc::clone(&om) as _, Arc::clone(&om) as _)
+            .unwrap();
+
+        // 1. HTTPS probe against a TLS Alert responder MUST return Err (NOT falsely alive!).
+        let alert_res = probe_outbound_rtt(
+            &inst.handle(),
+            "alert-out",
+            "https://example.com/generate_204",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(alert_res.is_err(), "TLS alert must be rejected as dead");
+
+        // 2. HTTP probe against HTTP 204 responder succeeds!
+        let ok_res = probe_outbound_rtt(
+            &inst.handle(),
+            "ok-out",
+            "http://example.com/generate_204",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(ok_res.is_ok());
+
+        // 3. BackgroundObserver prunes removed outbounds on probe cycle
+        let bg = BackgroundObserver::new(
+            ObservatoryProtoConfig {
+                subject_selector: vec!["".into()],
+                probe_url: "http://example.com/generate_204".into(),
+                ..Default::default()
+            },
+            None,
+            inst.handle(),
+        );
+        bg.record_probe_status(OutboundHealthStatus {
+            outbound_tag: Arc::from("removed-node"),
+            alive: true,
+            delay_ms: 10,
+            last_error_reason: None,
+            last_try_time: 1,
+            last_seen_time: 1,
+            health_ping: None,
+        });
+        om.remove_handler("alert-out").await.unwrap();
+        bg.run_probe_cycle().await;
+        let obs = bg.get_observation().await.unwrap();
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].outbound_tag.as_ref(), "ok-out");
+
+        // 4. BurstObserver prunes removed outbounds
+        let burst = BurstObserver::new(BurstProtoConfig::default(), inst.handle());
+        burst.record_sample(Arc::from("keep-me"), Some(Duration::from_millis(20)));
+        burst.record_sample(Arc::from("stale-me"), Some(Duration::from_millis(30)));
+        burst.prune_removed_tags(&[Arc::from("keep-me")]);
+        let b_obs = burst.get_observation().await.unwrap();
+        assert_eq!(b_obs.len(), 1);
+        assert_eq!(b_obs[0].outbound_tag.as_ref(), "keep-me");
+
+        // 5. MultiObservatory::get_observation_for_tag routes to named child observer!
+        let mut children: HashMap<String, Arc<dyn Observatory>> = HashMap::new();
+        children.insert("bg".into(), bg);
+        children.insert("burst".into(), burst);
+        let multi: Arc<dyn Observatory> = Arc::new(MultiObservatory { children });
+        let only_burst = multi.get_observation_for_tag("burst").await.unwrap();
+        assert_eq!(only_burst.len(), 1);
+        assert_eq!(only_burst[0].outbound_tag.as_ref(), "keep-me");
+        assert!(multi.get_observation_for_tag("missing").await.is_err());
     }
 }

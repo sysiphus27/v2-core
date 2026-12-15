@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use prost_types::Any;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +71,12 @@ impl VlessUserEntry {
             return Err(V2Error::config(format!(
                 "VLESS XTLS flow `{}` is removed and unsupported in v2fly v5",
                 acc.flow
+            )));
+        }
+        if !acc.encryption.is_empty() && acc.encryption != "none" {
+            return Err(V2Error::config(format!(
+                "VLESS `encryption` only supports `\"none\"` or empty, got `{}`",
+                acc.encryption
             )));
         }
         let uuid = Uuid::parse_str(acc.id.trim())
@@ -393,11 +400,13 @@ async fn relay_vless_inbound<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> V2Result<()> {
     let cancel = CancellationToken::new();
     let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+    let half_closed = Arc::new(AtomicBool::new(false));
     let (mut s_read, mut s_write) = tokio::io::split(stream);
     let l_reader = link.reader.clone();
     let l_writer = link.writer.clone();
 
     let t1 = timer.clone();
+    let hc1 = Arc::clone(&half_closed);
     let uplink = async {
         let res = if is_udp {
             copy_len16_stream_to_pipe(&mut s_read, &l_writer, &t1).await
@@ -406,12 +415,14 @@ async fn relay_vless_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         };
         if res.is_ok() {
             l_writer.close();
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
         }
         res
     };
 
     let t2 = timer.clone();
+    let hc2 = Arc::clone(&half_closed);
     let downlink = async {
         let resp_hdr = encode_vless_response_header();
         // Coalesce the 2-byte response header `[0x00, 0x00]` with the first response payload!
@@ -442,16 +453,22 @@ async fn relay_vless_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if !hdr_sent {
             s_write.write_all(&resp_hdr).await?;
-            s_write.flush().await?;
         }
-        let _ = s_write.shutdown().await;
+        s_write.flush().await?;
+        hc2.store(true, Ordering::Release);
         t2.set_timeout(policy.timeouts.uplink_only);
         Ok::<(), V2Error>(())
     };
 
     let outcome = tokio::select! {
         () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-        () = cancel.cancelled() => Err(V2Error::Timeout),
+        () = cancel.cancelled() => {
+            if half_closed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(V2Error::Timeout)
+            }
+        }
         r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
     };
     timer.cancel();
@@ -460,6 +477,7 @@ async fn relay_vless_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         link.writer.interrupt();
     } else {
         link.writer.close();
+        link.reader.interrupt();
     }
     outcome
 }
@@ -546,11 +564,13 @@ impl OutboundProxy for VlessOutbound {
         let policy = self.policy_for(user.level);
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut c_read, mut c_write) = tokio::io::split(conn);
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
 
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
         let uplink = async {
             if is_udp {
                 match tokio::time::timeout(FIRST_PAYLOAD_TIMEOUT, l_reader.read_multi_buffer())
@@ -583,12 +603,14 @@ impl OutboundProxy for VlessOutbound {
             } else {
                 crate::common::copy_pipe_to_async_write(&l_reader, &mut c_write, &t1).await?;
             }
-            let _ = c_write.shutdown().await;
+            c_write.flush().await?;
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let downlink = async {
             decode_vless_response_header(&mut c_read).await?;
             if is_udp {
@@ -597,13 +619,20 @@ impl OutboundProxy for VlessOutbound {
                 crate::common::copy_async_read_to_pipe(&mut c_read, &l_writer, &t2).await?;
             }
             l_writer.close();
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -612,6 +641,7 @@ impl OutboundProxy for VlessOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -920,7 +950,7 @@ mod tests {
                     .await
             });
             probe_c
-                .write_all(b"GET /secret/page HTTP/1.1\r\nHost: v2fly.org\r\n\r\n")
+                .write_all(b"GET /secret HTTP/1.1\r\nHost: v2fly.org\r\n\r\n")
                 .await
                 .unwrap();
             probe_c.shutdown().await.unwrap();
@@ -929,5 +959,21 @@ mod tests {
             srv.await.unwrap().unwrap();
             assert!(resp.ends_with(b"FALLBACK_OK"));
         }
+    }
+
+    #[test]
+    fn vless_account_rejects_unsupported_encryption_and_allows_empty_or_none() {
+        let mk = |enc: &str| ProtoUser {
+            level: 0,
+            email: "u@v2fly.org".into(),
+            account: Some(pack_any(&VlessProtoAccount {
+                id: "5783a3e7-e373-51cd-8642-c83782b807c5".into(),
+                flow: String::new(),
+                encryption: enc.into(),
+            })),
+        };
+        assert!(VlessUserEntry::from_proto_user(&mk("")).is_ok());
+        assert!(VlessUserEntry::from_proto_user(&mk("none")).is_ok());
+        assert!(VlessUserEntry::from_proto_user(&mk("aes-128-gcm")).is_err());
     }
 }

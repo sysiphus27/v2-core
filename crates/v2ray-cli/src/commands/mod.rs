@@ -6,22 +6,54 @@ use prost::Message as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use v2ray_common::{V2Error, V2Result};
+use std::time::Instant;
+use v2ray_common::{ConnectionMeta, V2Error, V2Result};
 use v2ray_conf::merge::{merge_documents, MergeInputFormat};
 use v2ray_conf::v4::compile_v4_value;
-use v2ray_core::{ComponentRegistry, FileSystemCapability, Instance, SandboxedFileSystem};
+use v2ray_core::{
+    ComponentRegistry, FileSystemCapability, Instance, InstanceHandle, SandboxedFileSystem,
+    SecurityEngine, TransportEnv,
+};
 use v2ray_distro::build_standard_distro;
+use v2ray_proto::pack_any;
 use v2ray_proto::v2ray::core::app::log::command::logger_service_client::LoggerServiceClient;
 use v2ray_proto::v2ray::core::app::log::command::RestartLoggerRequest;
+use v2ray_proto::v2ray::core::app::proxyman::command::handler_service_client::HandlerServiceClient;
+use v2ray_proto::v2ray::core::app::proxyman::command::{
+    AddInboundRequest, AddOutboundRequest, RemoveInboundRequest, RemoveOutboundRequest,
+};
+use v2ray_proto::v2ray::core::app::router::command::routing_service_client::RoutingServiceClient;
+use v2ray_proto::v2ray::core::app::router::command::{
+    GetBalancerInfoRequest, OverrideBalancerTargetRequest,
+};
 use v2ray_proto::v2ray::core::app::stats::command::stats_service_client::StatsServiceClient;
 use v2ray_proto::v2ray::core::app::stats::command::{
     GetStatsRequest, QueryStatsRequest, SysStatsRequest,
 };
+use v2ray_proto::v2ray::core::transport::internet::tls::Config as TlsProtoConfig;
 use v2ray_proto::v2ray::core::Config as MasterConfig;
-use v2ray_transport::tls::{calculate_pem_cert_chain_sha256_hash, generate_self_signed_p256_cert};
+use v2ray_transport::tls::{
+    calculate_pem_cert_chain_sha256_hash, generate_self_signed_p256_cert, TlsSecurityEngine,
+};
 use walkdir::WalkDir;
 use x25519_dalek::{PublicKey, StaticSecret};
 use x509_cert::Certificate;
+
+pub const EXIT_CODE_ERROR: i32 = 1;
+/// Matches Go v2ray `run` config/startup failure exit code (`23`) to avoid systemd crash loops.
+pub const EXIT_CODE_RUN_FAILURE: i32 = 23;
+
+#[derive(Debug)]
+pub struct CliExitError {
+    pub exit_code: i32,
+    pub error: V2Error,
+}
+
+impl CliExitError {
+    pub fn new(exit_code: i32, error: V2Error) -> Self {
+        Self { exit_code, error }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,7 +73,7 @@ pub enum Commands {
         #[arg(short = 'c', long = "config")]
         config: Vec<String>,
         #[arg(short = 'd', long = "confdir")]
-        confdir: Option<String>,
+        confdir: Vec<String>,
         #[arg(short = 'r', long = "recursive", default_value_t = false)]
         recursive: bool,
         #[arg(short = 'f', long = "format", default_value = "auto")]
@@ -52,7 +84,7 @@ pub enum Commands {
         #[arg(short = 'c', long = "config")]
         config: Vec<String>,
         #[arg(short = 'd', long = "confdir")]
-        confdir: Option<String>,
+        confdir: Vec<String>,
         #[arg(short = 'r', long = "recursive", default_value_t = false)]
         recursive: bool,
         #[arg(short = 'f', long = "format", default_value = "auto")]
@@ -63,7 +95,7 @@ pub enum Commands {
         #[arg(short = 'c', long = "config")]
         config: Vec<String>,
         #[arg(short = 'd', long = "confdir")]
-        confdir: Option<String>,
+        confdir: Vec<String>,
         #[arg(short = 'r', long = "recursive", default_value_t = false)]
         recursive: bool,
         #[arg(short = 'f', long = "format", default_value = "auto")]
@@ -80,7 +112,7 @@ pub enum Commands {
         #[arg(short = 'i', long = "input")]
         input: Option<String>,
     },
-    /// TLS certificate generation and Merkle chain hash utilities
+    /// TLS certificate generation, Merkle chain hash, and TLS handshake ping utilities
     Tls {
         #[command(subcommand)]
         action: TlsSubcommand,
@@ -104,9 +136,21 @@ pub enum TlsSubcommand {
         json: bool,
     },
     /// Calculate V2Ray cascaded Merkle SHA-256 pin hash of a PEM certificate chain
+    #[command(alias = "certChainHash", alias = "cert-chain-hash")]
     Hash {
         #[arg(long = "cert")]
         cert: String,
+    },
+    /// Probe a remote TLS endpoint using pure-Rust TLS handshake
+    Ping {
+        /// Target domain / SNI
+        domain: String,
+        /// Optional IP address override to dial instead of resolving domain
+        #[arg(long = "ip")]
+        ip: Option<String>,
+        /// Target TCP port
+        #[arg(long = "port", default_value_t = 443)]
+        port: u16,
     },
 }
 
@@ -140,6 +184,60 @@ pub enum ApiSubcommand {
         #[arg(long = "server", default_value = "127.0.0.1:10085")]
         server: String,
     },
+    /// Query balancer principle target & override info (`GetBalancerInfo`)
+    #[command(alias = "get-balancer-info")]
+    Bi {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(short = 'b', long = "tag")]
+        tag: String,
+    },
+    /// Override a balancer's principle target (`OverrideBalancerTarget`)
+    #[command(alias = "override-balancer-target")]
+    Bo {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(short = 'b', long = "balancer")]
+        balancer: String,
+        #[arg(short = 't', long = "target", default_value = "")]
+        target: String,
+    },
+    /// Dynamically add inbound handler(s) from config file(s) (`AddInbound`)
+    #[command(alias = "add-inbound")]
+    Addi {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(short = 'f', long = "format", default_value = "auto")]
+        format: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Dynamically add outbound handler(s) from config file(s) (`AddOutbound`)
+    #[command(alias = "add-outbound")]
+    Addo {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(short = 'f', long = "format", default_value = "auto")]
+        format: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Dynamically remove inbound handler(s) by tag (`RemoveInbound`)
+    #[command(alias = "remove-inbound")]
+    Rmi {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+    /// Dynamically remove outbound handler(s) by tag (`RemoveOutbound`)
+    #[command(alias = "remove-outbound")]
+    Rmo {
+        #[arg(long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,10 +246,36 @@ pub enum ConfigSource {
     Stdin,
 }
 
+fn read_env_with_dot_alias(upper: &str, dotted: &str) -> Option<String> {
+    std::env::var(upper)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var(dotted)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+}
+
+fn resolve_location_config_entry(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        let json = path.join("config.json");
+        if json.exists() {
+            return json;
+        }
+        let v5 = path.join("config.v5.json");
+        if v5.exists() {
+            return v5;
+        }
+        return json;
+    }
+    path.to_path_buf()
+}
+
 /// 6-tier V2Ray CLI configuration source discovery matching Go `main/commands/run.go`.
 pub fn resolve_config_sources(
     configs: &[String],
-    confdir: Option<&str>,
+    confdirs: &[String],
     recursive: bool,
     cwd: &Path,
 ) -> V2Result<Vec<ConfigSource>> {
@@ -166,8 +290,8 @@ pub fn resolve_config_sources(
         }
     }
 
-    // Tier 2: Explicit `-d` / `--confdir`
-    if let Some(dir) = confdir {
+    // Tier 2: Explicit `-d` / `--confdir` (supports multiple `-d` flags)
+    for dir in confdirs {
         collect_confdir(Path::new(dir), recursive, &mut out)?;
     }
 
@@ -175,29 +299,33 @@ pub fn resolve_config_sources(
         return Ok(out);
     }
 
-    // Tier 3: `V2RAY_LOCATION_CONFDIR`
-    if let Ok(env_dir) = std::env::var("V2RAY_LOCATION_CONFDIR") {
-        if !env_dir.trim().is_empty() {
-            collect_confdir(Path::new(&env_dir), recursive, &mut out)?;
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-    }
-
-    // Tier 4: `V2RAY_LOCATION_CONFIG`
-    if let Ok(env_cfg) = std::env::var("V2RAY_LOCATION_CONFIG") {
-        if !env_cfg.trim().is_empty() {
-            out.push(ConfigSource::File(PathBuf::from(env_cfg)));
+    // Tier 3: `V2RAY_LOCATION_CONFDIR` / `v2ray.location.confdir`
+    if let Some(env_dir) =
+        read_env_with_dot_alias("V2RAY_LOCATION_CONFDIR", "v2ray.location.confdir")
+    {
+        collect_confdir(Path::new(&env_dir), recursive, &mut out)?;
+        if !out.is_empty() {
             return Ok(out);
         }
     }
 
-    // Tier 5: Working-directory default `config.json`
-    let default_path = cwd.join("config.json");
-    if default_path.exists() {
-        out.push(ConfigSource::File(default_path));
+    // Tier 4: `V2RAY_LOCATION_CONFIG` / `v2ray.location.config` (supports directory or file)
+    if let Some(env_cfg) =
+        read_env_with_dot_alias("V2RAY_LOCATION_CONFIG", "v2ray.location.config")
+    {
+        out.push(ConfigSource::File(resolve_location_config_entry(
+            Path::new(&env_cfg),
+        )));
         return Ok(out);
+    }
+
+    // Tier 5: Working-directory default `config.json` / `config.v5.json`
+    for default_name in ["config.json", "config.v5.json"] {
+        let default_path = cwd.join(default_name);
+        if default_path.exists() {
+            out.push(ConfigSource::File(default_path));
+            return Ok(out);
+        }
     }
 
     // Tier 6: Fallback to stdin if no config file exists
@@ -236,6 +364,28 @@ fn collect_confdir(dir: &Path, recursive: bool, out: &mut Vec<ConfigSource>) -> 
     Ok(())
 }
 
+fn detect_format_from_path(path: &Path) -> &'static str {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.ends_with(".v5.json") || lower_name.ends_with(".v5.jsonc") {
+        return "jsonv5";
+    }
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("yaml" | "yml") => "yaml",
+        Some("toml") => "toml",
+        Some("pb" | "protobuf") => "protobuf",
+        _ => "auto",
+    }
+}
+
 /// Read, merge (when multiple JSONC/YAML/TOML files are supplied), and compile config sources.
 pub fn load_merged_config(
     sources: &[ConfigSource],
@@ -268,14 +418,8 @@ pub fn load_merged_config(
         let (path_opt, bytes) = &raw_docs[0];
         let effective_fmt = if format.eq_ignore_ascii_case("auto") {
             path_opt
-                .as_ref()
-                .and_then(|p| p.extension().and_then(|s| s.to_str()))
-                .map(|ext| match ext.to_ascii_lowercase().as_str() {
-                    "yaml" | "yml" => "yaml",
-                    "toml" => "toml",
-                    "pb" | "protobuf" => "protobuf",
-                    _ => "auto",
-                })
+                .as_deref()
+                .map(detect_format_from_path)
                 .unwrap_or("auto")
         } else {
             format
@@ -284,6 +428,9 @@ pub fn load_merged_config(
     }
 
     // Multiple files: normalize each through JSONC / YAML / TOML and perform 3-phase AST merge
+    let any_v5_file = raw_docs
+        .iter()
+        .any(|(p, _)| p.as_deref().is_some_and(|path| detect_format_from_path(path) == "jsonv5"));
     let mut merge_inputs: Vec<(MergeInputFormat, &[u8])> = Vec::with_capacity(raw_docs.len());
     for (path_opt, bytes) in &raw_docs {
         let fmt = path_opt
@@ -296,7 +443,8 @@ pub fn load_merged_config(
     }
 
     let merged_val = merge_documents(&merge_inputs)?;
-    if format.eq_ignore_ascii_case("jsonv5") {
+    if format.eq_ignore_ascii_case("jsonv5") || (format.eq_ignore_ascii_case("auto") && any_v5_file)
+    {
         let merged_bytes = serde_json::to_vec(&merged_val)
             .map_err(|e| V2Error::config(format!("failed to serialize merged v5 JSON: {e}")))?;
         registry.load_config("jsonv5", &merged_bytes, Some(fs), false)
@@ -333,7 +481,56 @@ pub fn generate_x25519_keypair(input_b64: Option<&str>) -> V2Result<(String, Str
     ))
 }
 
-pub async fn run_cli() -> V2Result<()> {
+async fn run_tls_ping(domain: &str, ip_override: Option<&str>, port: u16) -> V2Result<()> {
+    let dial_host = ip_override.unwrap_or(domain);
+    let dial_target = if dial_host.contains(':') && !dial_host.starts_with('[') {
+        format!("[{dial_host}]:{port}")
+    } else {
+        format!("{dial_host}:{port}")
+    };
+    println!("Tls ping: {domain} (dialing {dial_target})");
+    let tcp_start = Instant::now();
+    let stream = tokio::net::TcpStream::connect(&dial_target).await?;
+    let tcp_ms = tcp_start.elapsed().as_millis();
+    let remote_addr = stream.peer_addr().ok();
+    let local_addr = stream.local_addr().ok();
+
+    let tls_cfg = TlsProtoConfig {
+        server_name: domain.to_owned(),
+        allow_insecure: true,
+        next_protocol: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        ..TlsProtoConfig::default()
+    };
+    let mut meta = ConnectionMeta::default();
+    meta.remote_addr = remote_addr;
+    meta.local_addr = local_addr;
+
+    let tls_start = Instant::now();
+    let (_tls_stream, out_meta) = TlsSecurityEngine::new()
+        .wrap_client(
+            Box::new(stream),
+            meta,
+            &pack_any(&tls_cfg),
+            Some(domain),
+            &TransportEnv::standalone(),
+            &InstanceHandle::detached(),
+        )
+        .await?;
+    let tls_ms = tls_start.elapsed().as_millis();
+    println!(
+        "TLS handshake succeeded: remote={} tcp={}ms tls={}ms alpn={} peer_certs={}",
+        remote_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| dial_target),
+        tcp_ms,
+        tls_ms,
+        out_meta.negotiated_alpn.as_deref().unwrap_or("<none>"),
+        out_meta.peer_cert_chain_der.len()
+    );
+    Ok(())
+}
+
+pub async fn run_cli() -> Result<(), CliExitError> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -342,6 +539,19 @@ pub async fn run_cli() -> V2Result<()> {
         .try_init();
 
     let cli = Cli::parse();
+    let is_run_cmd = matches!(cli.command, Some(Commands::Run { .. }));
+    let fail_code = if is_run_cmd {
+        EXIT_CODE_RUN_FAILURE
+    } else {
+        EXIT_CODE_ERROR
+    };
+
+    run_cli_inner(cli)
+        .await
+        .map_err(|e| CliExitError::new(fail_code, e))
+}
+
+async fn run_cli_inner(cli: Cli) -> V2Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let fs: Arc<dyn FileSystemCapability> = Arc::new(SandboxedFileSystem::new(cwd.clone()));
 
@@ -382,6 +592,9 @@ pub async fn run_cli() -> V2Result<()> {
                 let hash = calculate_pem_cert_chain_sha256_hash(&raw)?;
                 println!("CERT CHAIN SHA256 HASH: {hash}");
             }
+            TlsSubcommand::Ping { domain, ip, port } => {
+                run_tls_ping(&domain, ip.as_deref(), port).await?;
+            }
         },
         Some(Commands::Convert {
             config,
@@ -391,7 +604,7 @@ pub async fn run_cli() -> V2Result<()> {
             output,
         }) => {
             let registry = build_standard_distro()?;
-            let sources = resolve_config_sources(&config, confdir.as_deref(), recursive, &cwd)?;
+            let sources = resolve_config_sources(&config, &confdir, recursive, &cwd)?;
             let master = load_merged_config(&sources, &format, &fs, &registry)?;
             let pb = master.encode_to_vec();
             if let Some(out_path) = output {
@@ -407,7 +620,7 @@ pub async fn run_cli() -> V2Result<()> {
             format,
         }) => {
             let registry = build_standard_distro()?;
-            let sources = resolve_config_sources(&config, confdir.as_deref(), recursive, &cwd)?;
+            let sources = resolve_config_sources(&config, &confdir, recursive, &cwd)?;
             let master = load_merged_config(&sources, &format, &fs, &registry)?;
             let instance = Instance::new_with_fs(master, registry, fs).await?;
             instance.close().await?;
@@ -420,7 +633,7 @@ pub async fn run_cli() -> V2Result<()> {
             format,
         }) => {
             let registry = build_standard_distro()?;
-            let sources = resolve_config_sources(&config, confdir.as_deref(), recursive, &cwd)?;
+            let sources = resolve_config_sources(&config, &confdir, recursive, &cwd)?;
             let master = load_merged_config(&sources, &format, &fs, &registry)?;
             let instance = Instance::new_with_fs(master, registry, fs).await?;
             instance.start().await?;
@@ -432,12 +645,15 @@ pub async fn run_cli() -> V2Result<()> {
             tracing::info!("Shutdown signal received, stopping V2Ray instance...");
             instance.close().await?;
         }
-        Some(Commands::Api { action }) => run_api_command(action).await?,
+        Some(Commands::Api { action }) => run_api_command(action, &fs).await?,
     }
     Ok(())
 }
 
-async fn run_api_command(action: ApiSubcommand) -> V2Result<()> {
+async fn run_api_command(
+    action: ApiSubcommand,
+    fs: &Arc<dyn FileSystemCapability>,
+) -> V2Result<()> {
     let endpoint = |server: &str| {
         if server.starts_with("http://") || server.starts_with("https://") {
             server.to_owned()
@@ -524,6 +740,120 @@ async fn run_api_command(action: ApiSubcommand) -> V2Result<()> {
                 .map_err(|e| V2Error::other(format!("RestartLogger RPC failed: {e}")))?;
             println!("Logger restarted.");
         }
+        ApiSubcommand::Bi { server, tag } => {
+            let mut client = RoutingServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            let resp = client
+                .get_balancer_info(GetBalancerInfoRequest { tag })
+                .await
+                .map_err(|e| V2Error::other(format!("GetBalancerInfo RPC failed: {e}")))?
+                .into_inner();
+            let bal = resp.balancer.unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "override": bal.r#override.map(|o| o.target),
+                    "principle_target": bal.principle_target.map(|p| p.tag).unwrap_or_default(),
+                }))
+                .unwrap()
+            );
+        }
+        ApiSubcommand::Bo {
+            server,
+            balancer,
+            target,
+        } => {
+            let mut client = RoutingServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            client
+                .override_balancer_target(OverrideBalancerTargetRequest {
+                    balancer_tag: balancer,
+                    target,
+                })
+                .await
+                .map_err(|e| V2Error::other(format!("OverrideBalancerTarget RPC failed: {e}")))?;
+            println!("Balancer override updated.");
+        }
+        ApiSubcommand::Addi {
+            server,
+            format,
+            files,
+        } => {
+            let registry = build_standard_distro()?;
+            let sources: Vec<ConfigSource> = files
+                .iter()
+                .map(|f| ConfigSource::File(PathBuf::from(f)))
+                .collect();
+            let master = load_merged_config(&sources, &format, fs, &registry)?;
+            let mut client = HandlerServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            for inbound in master.inbound {
+                let tag = inbound.tag.clone();
+                client
+                    .add_inbound(AddInboundRequest {
+                        inbound: Some(inbound),
+                    })
+                    .await
+                    .map_err(|e| V2Error::other(format!("AddInbound `{tag}` RPC failed: {e}")))?;
+                println!("Added inbound: {tag}");
+            }
+        }
+        ApiSubcommand::Addo {
+            server,
+            format,
+            files,
+        } => {
+            let registry = build_standard_distro()?;
+            let sources: Vec<ConfigSource> = files
+                .iter()
+                .map(|f| ConfigSource::File(PathBuf::from(f)))
+                .collect();
+            let master = load_merged_config(&sources, &format, fs, &registry)?;
+            let mut client = HandlerServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            for outbound in master.outbound {
+                let tag = outbound.tag.clone();
+                client
+                    .add_outbound(AddOutboundRequest {
+                        outbound: Some(outbound),
+                    })
+                    .await
+                    .map_err(|e| V2Error::other(format!("AddOutbound `{tag}` RPC failed: {e}")))?;
+                println!("Added outbound: {tag}");
+            }
+        }
+        ApiSubcommand::Rmi { server, tags } => {
+            let mut client = HandlerServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            for tag in tags {
+                client
+                    .remove_inbound(RemoveInboundRequest { tag: tag.clone() })
+                    .await
+                    .map_err(|e| {
+                        V2Error::other(format!("RemoveInbound `{tag}` RPC failed: {e}"))
+                    })?;
+                println!("Removed inbound: {tag}");
+            }
+        }
+        ApiSubcommand::Rmo { server, tags } => {
+            let mut client = HandlerServiceClient::connect(endpoint(&server))
+                .await
+                .map_err(|e| V2Error::other(format!("gRPC connect failed: {e}")))?;
+            for tag in tags {
+                client
+                    .remove_outbound(RemoveOutboundRequest { tag: tag.clone() })
+                    .await
+                    .map_err(|e| {
+                        V2Error::other(format!("RemoveOutbound `{tag}` RPC failed: {e}"))
+                    })?;
+                println!("Removed outbound: {tag}");
+            }
+        }
     }
     Ok(())
 }
@@ -581,6 +911,44 @@ mod tests {
         assert_eq!(pub_b64, pub2);
     }
 
+    #[test]
+    fn test_cli_v5_json_detection_multi_confdir_and_aliases() {
+        assert_eq!(
+            detect_format_from_path(Path::new("/etc/v2ray/config.v5.json")),
+            "jsonv5"
+        );
+        assert_eq!(
+            detect_format_from_path(Path::new("/etc/v2ray/config.v5.jsonc")),
+            "jsonv5"
+        );
+        assert_eq!(
+            detect_format_from_path(Path::new("/etc/v2ray/config.json")),
+            "auto"
+        );
+
+        let dir = unique_tmp_dir("loc_cfg");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        assert_eq!(resolve_location_config_entry(&dir), cfg_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify `tls certChainHash` alias and `api bi/bo/addi/addo/rmi/rmo` parse cleanly
+        let parsed = Cli::try_parse_from(["v2ray", "tls", "certChainHash", "--cert", "a.pem"]);
+        assert!(parsed.is_ok());
+        let parsed_bo = Cli::try_parse_from([
+            "v2ray",
+            "api",
+            "bo",
+            "--balancer",
+            "bal1",
+            "--target",
+            "out2",
+        ]);
+        assert!(parsed_bo.is_ok());
+        let parsed_multi_d = Cli::try_parse_from(["v2ray", "run", "-d", "dir1", "-d", "dir2"]);
+        assert!(parsed_multi_d.is_ok());
+    }
+
     #[tokio::test]
     async fn test_cli_confdir_merge_and_dry_run_instance_boot() {
         let dir = unique_tmp_dir("merge");
@@ -602,8 +970,8 @@ mod tests {
         )
         .unwrap();
 
-        let sources =
-            resolve_config_sources(&[], Some(dir.to_str().unwrap()), false, &dir).unwrap();
+        let confdirs = vec![dir.to_str().unwrap().to_owned()];
+        let sources = resolve_config_sources(&[], &confdirs, false, &dir).unwrap();
         assert_eq!(sources.len(), 2);
 
         let registry = build_standard_distro().unwrap();

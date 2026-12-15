@@ -316,6 +316,10 @@ impl TransportPlugin for HttpUpgradeTransport {
         "httpupgrade"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,

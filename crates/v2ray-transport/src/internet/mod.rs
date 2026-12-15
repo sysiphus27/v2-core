@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use prost::Message;
 use prost_types::Any;
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -9,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use v2ray_common::{ConnectionMeta, Destination, SessionContext, V2Error, V2Result};
+use v2ray_common::{ConnectionMeta, Destination, Network, SessionContext, V2Error, V2Result};
 use v2ray_core::{
     BoxedPacketConn, BoxedTransportListener, BoxedTransportStream, ComponentRegistry,
     InstanceHandle, OnInboundConnection, OnInboundDatagram, PacketConn, TransportEnv,
@@ -202,7 +203,25 @@ fn is_builtin_security_aware_transport(proto_key: &str) -> bool {
             | "v2ray.core.transport.internet.rrpit.transport.Config"
             | "tlsmirror"
             | "v2ray.core.transport.internet.tlsmirror.server.Config"
+            | "hysteria2"
+            | "hy2"
+            | "v2ray.core.transport.internet.hysteria2.Config"
     )
+}
+
+/// Deterministic SHA-256 hash of a `StreamConfig` (covering protocol, transport, security, and socket
+/// settings) for collision-free connection pooling keys (`REV-P1-05`).
+pub fn stream_config_pool_hash(stream_config: Option<&StreamConfig>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    match stream_config {
+        None => hasher.update([0u8]),
+        Some(sc) => {
+            hasher.update([1u8]);
+            let encoded = sc.encode_to_vec();
+            hasher.update(&encoded);
+        }
+    }
+    hasher.finalize().into()
 }
 
 /// Extract the typed Protobuf transport config `M` from `StreamConfig::transport_settings`.
@@ -351,7 +370,16 @@ pub async fn dial_stream(
     let reg = instance
         .registry()
         .ok_or_else(|| V2Error::other("instance registry unavailable"))?;
-    let proto = effective_protocol_name(stream_config);
+    let mut proto = effective_protocol_name(stream_config);
+    let is_default_tcp = matches!(
+        strip_type_url(proto),
+        "" | "tcp" | "v2ray.core.transport.internet.tcp.Config"
+    );
+    if is_default_tcp && dest.network == Network::Udp {
+        proto = "udp";
+    } else if is_default_tcp && dest.network == Network::Unix {
+        proto = "domainsocket";
+    }
     let plugin = reg
         .get_transport(proto)
         .ok_or_else(|| V2Error::NotFound(format!("transport plugin `{proto}` not registered")))?;
@@ -360,7 +388,7 @@ pub async fn dial_stream(
         .dial_stream(ctx, dest.clone(), stream_config, env, instance)
         .await?;
 
-    if is_builtin_security_aware_transport(proto) {
+    if plugin.handles_own_security() || is_builtin_security_aware_transport(proto) {
         Ok((stream, meta))
     } else {
         wrap_security_client(
@@ -387,12 +415,20 @@ pub async fn listen_stream(
     let reg = instance
         .registry()
         .ok_or_else(|| V2Error::other("instance registry unavailable"))?;
-    let proto = effective_protocol_name(stream_config);
+    let mut proto = effective_protocol_name(stream_config);
+    if bind_addr.network == Network::Unix
+        && matches!(
+            strip_type_url(proto),
+            "" | "tcp" | "v2ray.core.transport.internet.tcp.Config"
+        )
+    {
+        proto = "domainsocket";
+    }
     let plugin = reg
         .get_transport(proto)
         .ok_or_else(|| V2Error::NotFound(format!("transport plugin `{proto}` not registered")))?;
 
-    if is_builtin_security_aware_transport(proto) {
+    if plugin.handles_own_security() || is_builtin_security_aware_transport(proto) {
         plugin
             .listen_stream(bind_addr, stream_config, env, instance, on_conn)
             .await
@@ -819,5 +855,102 @@ impl v2ray_core::TransportListener for SimpleCancelListener {
 impl Drop for SimpleCancelListener {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use v2ray_common::Address;
+    use v2ray_core::TransportPlugin;
+
+    #[test]
+    fn test_hysteria2_is_security_aware_and_self_secured_plugins_opt_in() {
+        assert!(is_builtin_security_aware_transport("hysteria2"));
+        assert!(is_builtin_security_aware_transport("hy2"));
+        assert!(is_builtin_security_aware_transport(
+            "v2ray.core.transport.internet.hysteria2.Config"
+        ));
+        assert!(crate::quic::QuicTransport.handles_own_security());
+        assert!(crate::grpc::GrpcTransport.handles_own_security());
+        assert!(crate::h2::H2Transport.handles_own_security());
+        assert!(crate::ws::WsTransport.handles_own_security());
+        assert!(crate::httpupgrade::HttpUpgradeTransport.handles_own_security());
+        assert!(crate::request::RequestTransport.handles_own_security());
+        assert!(crate::tlsmirror::TlsMirrorEngine.handles_own_security());
+    }
+
+    #[tokio::test]
+    async fn test_dial_stream_routes_udp_dest_to_udp_and_unix_listen_to_domainsocket() {
+        let mut reg = ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        // 1. REV-P0-07: dial_stream with empty/"tcp" StreamConfig and Network::Udp must route to UDP!
+        let udp_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+            udp_srv.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let default_tcp_sc = StreamConfig {
+            protocol_name: "tcp".into(),
+            ..Default::default()
+        };
+        let (mut client_udp, _) = dial_stream(
+            &SessionContext::new(),
+            Destination::from_socket_addr(Network::Udp, udp_addr),
+            Some(&default_tcp_sc),
+            &env,
+            &inst.handle(),
+        )
+        .await
+        .unwrap();
+        client_udp.write_all(b"udp-routed").await.unwrap();
+        let mut reply = [0u8; 10];
+        client_udp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"udp-routed");
+        echo_task.await.unwrap();
+
+        // 2. REV-P0-08: listen_stream with Network::Unix and empty/"tcp" StreamConfig routes to domainsocket!
+        let sock_path = format!("/tmp/v2core_rev_p0_08_{}.sock", uuid::Uuid::new_v4());
+        let unix_dest = Destination::new(Network::Unix, Address::Domain(Arc::from(sock_path.as_str())), 0);
+        let ln = listen_stream(
+            unix_dest.clone(),
+            Some(&default_tcp_sc),
+            &env,
+            &inst.handle(),
+            Arc::new(|mut s, _| {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4];
+                    s.read_exact(&mut b).await.unwrap();
+                    s.write_all(&b).await.unwrap();
+                });
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (mut uds_client, _) = dial_stream(
+            &SessionContext::new(),
+            unix_dest,
+            Some(&default_tcp_sc),
+            &env,
+            &inst.handle(),
+        )
+        .await
+        .unwrap();
+        uds_client.write_all(b"unix").await.unwrap();
+        let mut ur = [0u8; 4];
+        uds_client.read_exact(&mut ur).await.unwrap();
+        assert_eq!(&ur, b"unix");
+        ln.close().await.unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

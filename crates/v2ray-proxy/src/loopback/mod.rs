@@ -59,6 +59,7 @@ impl OutboundProxy for LoopbackOutbound {
         let mut reentry_ctx = ctx.clone();
         reentry_ctx.proxy_chain_depth += 1;
         // Match Go `loopback.go:42-50`: reset `Content` with `skip_dns_resolve = true` and rewrite `inbound.tag`!
+        reentry_ctx.content = v2ray_common::ContentSessionInfo::default();
         reentry_ctx.content.skip_dns_resolve = true;
         match &mut reentry_ctx.inbound {
             Some(inb) => {
@@ -124,7 +125,7 @@ mod tests {
     use v2ray_core::{BoxedTransportStream, Feature};
 
     struct InspectingDispatcher {
-        seen_tag_and_skip_dns: Mutex<Option<(String, bool)>>,
+        seen_tag_and_skip_dns: Mutex<Option<(String, bool, bool)>>,
     }
     impl Feature for InspectingDispatcher {
         fn name(&self) -> &'static str {
@@ -135,8 +136,11 @@ mod tests {
     impl Dispatcher for InspectingDispatcher {
         async fn dispatch(&self, ctx: SessionContext, _dest: Destination) -> V2Result<Link> {
             let tag = ctx.inbound_tag().unwrap_or("").to_owned();
+            let content_cleared = ctx.content.protocol.is_none()
+                && ctx.content.sniffer_domain.is_none()
+                && ctx.content.attributes.is_empty();
             *self.seen_tag_and_skip_dns.lock().unwrap() =
-                Some((tag, ctx.content.skip_dns_resolve));
+                Some((tag, ctx.content.skip_dns_resolve, content_cleared));
             let (c_link, s_link) = link_pair(PipeOptions::default());
             tokio::spawn(async move {
                 let mut s = LinkAsyncStream::new(s_link);
@@ -189,6 +193,11 @@ mod tests {
 
         let (app_l, proxy_l) = link_pair(PipeOptions::default());
         let mut ctx = SessionContext::with_inbound_tag("original-tag");
+        ctx.content.protocol = Some("tls".into());
+        ctx.content.sniffer_domain = Some("stale.example.com".into());
+        ctx.content
+            .attributes
+            .insert("host".into(), "stale.example.com".into());
         ctx.outbound = Some(OutboundSessionInfo::new(Destination::tcp(
             Address::parse("v2fly.org"),
             443,
@@ -208,7 +217,7 @@ mod tests {
         res.unwrap();
         assert_eq!(
             *disp.seen_tag_and_skip_dns.lock().unwrap(),
-            Some(("reentered-tag".into(), true))
+            Some(("reentered-tag".into(), true, true))
         );
 
         // Recursion guard check

@@ -14,7 +14,7 @@ use crate::common::relay_stream_and_link;
 use async_trait::async_trait;
 use prost_types::Any;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +33,27 @@ use v2ray_proto::{pack_any, unpack_any};
 const NET_TCP_ONLY: &[Network] = &[Network::Tcp];
 const NET_UDP_ONLY: &[Network] = &[Network::Udp];
 const NET_TCP_UDP: &[Network] = &[Network::Tcp, Network::Udp];
+
+#[inline]
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+#[inline]
+fn unmap_socket_addr(sa: SocketAddr) -> SocketAddr {
+    SocketAddr::new(unmap_ip(sa.ip()), sa.port())
+}
+
+#[inline]
+fn unmap_destination(mut dest: Destination) -> Destination {
+    if let Address::Ip(ip) = dest.address {
+        dest.address = Address::Ip(unmap_ip(ip));
+    }
+    dest
+}
 
 /// Query Linux netfilter `SO_ORIGINAL_DST` (IPv4) or `IP6T_SO_ORIGINAL_DST` (IPv6) on a raw socket FD.
 #[cfg(target_os = "linux")]
@@ -74,9 +95,9 @@ pub fn query_linux_so_original_dst(fd: std::os::fd::RawFd) -> Option<SocketAddr>
         )
     };
     if rc6 == 0 && i32::from(addr6.sin6_family) == libc::AF_INET6 {
-        let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr);
+        let ip = unmap_ip(IpAddr::V6(Ipv6Addr::from(addr6.sin6_addr.s6_addr)));
         let port = u16::from_be(addr6.sin6_port);
-        return Some(SocketAddr::new(IpAddr::V6(ip), port));
+        return Some(SocketAddr::new(ip, port));
     }
     None
 }
@@ -94,6 +115,9 @@ fn try_open_linux_tproxy_udp_socket(
     use std::os::fd::AsRawFd;
 
     const IPV6_TRANSPARENT_OPT: libc::c_int = 75;
+
+    let forged_src = unmap_socket_addr(forged_src);
+    let lan_client = unmap_socket_addr(lan_client);
 
     if forged_src.is_ipv4() != lan_client.is_ipv4() {
         return None;
@@ -226,7 +250,7 @@ impl DokodemoInbound {
         let mut overridden = false;
         if self.follow_redirect {
             if let Some(orig) = &meta.original_dst {
-                let mut d = orig.clone();
+                let mut d = unmap_destination(orig.clone());
                 d.network = network;
                 if d.port != 0 {
                     return Ok((d, true));
@@ -234,7 +258,7 @@ impl DokodemoInbound {
             }
             if let Some(out) = &ctx.outbound {
                 if out.target.port != 0 {
-                    let mut d = out.target.clone();
+                    let mut d = unmap_destination(out.target.clone());
                     d.network = network;
                     return Ok((d, true));
                 }
@@ -254,11 +278,6 @@ impl DokodemoInbound {
             .fixed_address
             .clone()
             .ok_or_else(|| V2Error::protocol("Dokodemo unable to determine target destination"))?;
-        if self.fixed_port == 0 {
-            return Err(V2Error::protocol(
-                "Dokodemo target port is 0 and no redirect target was found",
-            ));
-        }
         Ok((
             Destination::new(network, addr, self.fixed_port),
             overridden,
@@ -324,8 +343,10 @@ impl InboundProxy for DokodemoInbound {
         };
 
         let active_up_readers = Arc::new(AtomicUsize::new(if tproxy_sock.is_some() { 2 } else { 1 }));
+        let half_closed = Arc::new(AtomicBool::new(false));
 
         let cnt1 = Arc::clone(&active_up_readers);
+        let hc1 = Arc::clone(&half_closed);
         let lw1 = l_writer.clone();
         let t1 = timer.clone();
         let dest_ep1 = dest.clone();
@@ -345,6 +366,7 @@ impl InboundProxy for DokodemoInbound {
             }
             if cnt1.fetch_sub(1, Ordering::AcqRel) == 1 {
                 lw1.close();
+                hc1.store(true, Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
             }
             Ok::<(), V2Error>(())
@@ -352,6 +374,7 @@ impl InboundProxy for DokodemoInbound {
 
         let tproxy_up_sock = tproxy_sock.clone();
         let cnt2 = Arc::clone(&active_up_readers);
+        let hc2 = Arc::clone(&half_closed);
         let lw2 = l_writer.clone();
         let t_tp = timer.clone();
         let dest_ep2 = dest.clone();
@@ -374,12 +397,14 @@ impl InboundProxy for DokodemoInbound {
             }
             if cnt2.fetch_sub(1, Ordering::AcqRel) == 1 {
                 lw2.close();
+                hc2.store(true, Ordering::Release);
                 t_tp.set_timeout(policy.timeouts.downlink_only);
             }
             Ok(())
         };
 
         let t2 = timer.clone();
+        let hc3 = Arc::clone(&half_closed);
         let downlink = async move {
             while let Some(mb) = l_reader.read_multi_buffer().await? {
                 t2.update();
@@ -395,13 +420,20 @@ impl InboundProxy for DokodemoInbound {
                     }
                 }
             }
+            hc3.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(hub_uplink, tproxy_uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -410,6 +442,7 @@ impl InboundProxy for DokodemoInbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -558,6 +591,23 @@ mod tests {
                 fut
             );
             res.unwrap();
+        }
+
+        // 3. FollowRedirect unmaps IPv4-mapped IPv6 (`::ffff:93.184.216.34`) original_dst!
+        {
+            let mut meta = ConnectionMeta::default();
+            meta.original_dst = Some(Destination::udp(
+                Address::Ip(IpAddr::V6("::ffff:93.184.216.34".parse().unwrap())),
+                53,
+            ));
+            let (resolved, overridden) = door
+                .resolve_target(&SessionContext::new(), Network::Udp, &meta)
+                .unwrap();
+            assert!(overridden);
+            assert_eq!(
+                resolved,
+                Destination::udp(Address::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))), 53)
+            );
         }
 
         let seen = disp.seen.lock().unwrap().clone();

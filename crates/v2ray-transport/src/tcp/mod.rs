@@ -35,6 +35,10 @@ impl TransportPlugin for TcpTransport {
         "tcp"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,

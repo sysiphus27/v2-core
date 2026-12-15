@@ -14,8 +14,8 @@ use self::chunk::{
 };
 use self::kdf::{cmd_key_from_uuid, fnv1a_32};
 use crate::common::{
-    parse_port_then_address, try_read_first_payload, write_port_then_address, RoundRobinPicker,
-    TimedReplayFilter, FIRST_PAYLOAD_TIMEOUT,
+    parse_port_then_address, try_read_first_payload, write_port_then_address, ReplayFilter,
+    RoundRobinPicker, FIRST_PAYLOAD_TIMEOUT,
 };
 use crate::drainer::{
     update_vmess_server_behavior_seed, vmess_client_behavior_seed, BehaviorSeedLimitedDrainer,
@@ -27,6 +27,7 @@ use prost_types::Any;
 use rand::{Rng, RngCore};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -184,7 +185,7 @@ struct ValidatorState {
 
 pub struct VmessUserValidator {
     state: RwLock<ValidatorState>,
-    replay_filter: TimedReplayFilter,
+    replay_filter: ReplayFilter,
     session_history: SessionHistory,
 }
 
@@ -202,7 +203,7 @@ impl VmessUserValidator {
                 behavior_seed: 0,
                 behavior_fused: false,
             }),
-            replay_filter: TimedReplayFilter::new(120),
+            replay_filter: ReplayFilter::with_interval_secs(120),
             session_history: SessionHistory::new(),
         }
     }
@@ -632,11 +633,13 @@ async fn relay_vmess_inbound<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> V2Result<()> {
     let cancel = CancellationToken::new();
     let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+    let half_closed = Arc::new(AtomicBool::new(false));
     let (mut c_read, mut c_write) = tokio::io::split(conn);
     let l_reader = link.reader.clone();
     let l_writer = link.writer.clone();
 
     let t1 = timer.clone();
+    let hc1 = Arc::clone(&half_closed);
     let uplink = async {
         while let Some(chunk) = body_reader.read_chunk(&mut c_read).await? {
             t1.update();
@@ -647,11 +650,13 @@ async fn relay_vmess_inbound<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         l_writer.close();
+        hc1.store(true, Ordering::Release);
         t1.set_timeout(policy.timeouts.downlink_only);
         Ok::<(), V2Error>(())
     };
 
     let t2 = timer.clone();
+    let hc2 = Arc::clone(&half_closed);
     let downlink = async {
         let mut hdr_sent = false;
         while let Some(mb) = l_reader.read_multi_buffer().await? {
@@ -668,14 +673,21 @@ async fn relay_vmess_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         if send_eof {
             body_writer.write_eof(&mut c_write).await?;
         }
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut c_write).await;
+        tokio::io::AsyncWriteExt::flush(&mut c_write).await?;
+        hc2.store(true, Ordering::Release);
         t2.set_timeout(policy.timeouts.uplink_only);
         Ok::<(), V2Error>(())
     };
 
     let outcome = tokio::select! {
         () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-        () = cancel.cancelled() => Err(V2Error::Timeout),
+        () = cancel.cancelled() => {
+            if half_closed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(V2Error::Timeout)
+            }
+        }
         r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
     };
     timer.cancel();
@@ -684,6 +696,7 @@ async fn relay_vmess_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         link.writer.interrupt();
     } else {
         link.writer.close();
+        link.reader.interrupt();
     }
     outcome
 }
@@ -832,19 +845,42 @@ impl OutboundProxy for VmessOutbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut c_read, mut c_write) = tokio::io::split(conn);
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
 
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
+        let is_packet = transfer_type == VmessTransferType::Packet;
         let uplink = async {
-            // Coalesce 0-RTT initial payload with the AEAD request header in a single write when ready within 100ms.
-            let first = try_read_first_payload(&l_reader, FIRST_PAYLOAD_TIMEOUT).await?;
-            tokio::io::AsyncWriteExt::write_all(&mut c_write, &req_hdr_bytes).await?;
-            if let Some(first_bytes) = first {
-                if !first_bytes.is_empty() {
-                    let mb = multi_buffer_from_slice(&first_bytes);
-                    body_writer.write_multi_buffer(&mut c_write, &mb).await?;
+            // Coalesce 0-RTT initial payload with the AEAD request header in a single flush.
+            // For UDP (`VmessTransferType::Packet`), preserve individual datagram boundaries inside `MultiBuffer`!
+            if is_packet {
+                let first_mb = match tokio::time::timeout(
+                    FIRST_PAYLOAD_TIMEOUT,
+                    l_reader.read_multi_buffer(),
+                )
+                .await
+                {
+                    Ok(Ok(mb_opt)) => mb_opt,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => None,
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut c_write, &req_hdr_bytes).await?;
+                if let Some(mb) = first_mb {
+                    if !mb.is_empty() {
+                        body_writer.write_multi_buffer(&mut c_write, &mb).await?;
+                    }
+                }
+            } else {
+                let first = try_read_first_payload(&l_reader, FIRST_PAYLOAD_TIMEOUT).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut c_write, &req_hdr_bytes).await?;
+                if let Some(first_bytes) = first {
+                    if !first_bytes.is_empty() {
+                        let mb = multi_buffer_from_slice(&first_bytes);
+                        body_writer.write_multi_buffer(&mut c_write, &mb).await?;
+                    }
                 }
             }
             tokio::io::AsyncWriteExt::flush(&mut c_write).await?;
@@ -856,12 +892,14 @@ impl OutboundProxy for VmessOutbound {
             if send_eof {
                 body_writer.write_eof(&mut c_write).await?;
             }
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut c_write).await;
+            tokio::io::AsyncWriteExt::flush(&mut c_write).await?;
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let downlink = async {
             decode_vmess_response_header(
                 &resp_body_key,
@@ -880,13 +918,20 @@ impl OutboundProxy for VmessOutbound {
                 }
             }
             l_writer.close();
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -895,6 +940,7 @@ impl OutboundProxy for VmessOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -1240,5 +1286,41 @@ mod tests {
             );
         }
         let _ = run_vmess_roundtrip;
+    }
+
+    #[tokio::test]
+    async fn vmess_udp_preserves_datagram_boundaries_and_rejects_oversized_packet() {
+        let params = VmessBodyCryptoParams {
+            security: VmessWireSecurity::Aes128Gcm,
+            option: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING,
+            transfer_type: VmessTransferType::Packet,
+            stream_body_key: [0x11u8; 16],
+            stream_body_iv: [0x22u8; 16],
+            req_body_key: [0x11u8; 16],
+            req_body_iv: [0x22u8; 16],
+        };
+        let mut writer = VmessBodyWriter::new(&params).unwrap();
+        let mut reader = VmessBodyReader::new(&params).unwrap();
+
+        // Two distinct UDP datagrams inside one MultiBuffer must arrive as two distinct chunks!
+        let mut wire = Vec::new();
+        let mut mb = MultiBuffer::new();
+        mb.push(v2ray_common::IoBuffer::from_slice(b"dgram-alpha"));
+        mb.push(v2ray_common::IoBuffer::from_slice(b"dgram-beta"));
+        writer.write_multi_buffer(&mut wire, &mb).await.unwrap();
+        writer.write_eof(&mut wire).await.unwrap();
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let c1 = reader.read_chunk(&mut cursor).await.unwrap().unwrap();
+        let c2 = reader.read_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(c1.as_slice(), b"dgram-alpha");
+        assert_eq!(c2.as_slice(), b"dgram-beta");
+        assert!(reader.read_chunk(&mut cursor).await.unwrap().is_none());
+
+        // Oversized UDP datagram (> BUF_SIZE - overhead) must return Err instead of silent truncation!
+        let mut oversized_mb = MultiBuffer::new();
+        oversized_mb.push(v2ray_common::IoBuffer::from_slice(&vec![0xAAu8; 10_000]));
+        let mut sink = Vec::new();
+        assert!(writer.write_multi_buffer(&mut sink, &oversized_mb).await.is_err());
     }
 }

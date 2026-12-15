@@ -4,11 +4,12 @@ use crate::v4::common::{
 };
 use crate::v5::{V5CompileContext, V5ImplementationRegistry};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
+use prost::Message;
 use prost_types::Any as ProtoAny;
 use serde::Deserialize;
 use std::collections::HashMap;
 use v2ray_common::{Address, V2Error, V2Result};
-use v2ray_proto::pack_any;
+use v2ray_proto::{pack_any, pack_raw_any};
 use v2ray_proto::v2ray::core::{
     common::{
         net::Endpoint as ProtoEndpoint,
@@ -120,7 +121,14 @@ pub fn build_v4_inbound_proxy(
             let dto: Shadowsocks2022Dto = serde_json::from_slice(body).map_err(|e| {
                 V2Error::config(format!("invalid shadowsocks2022 inbound settings: {e}"))
             })?;
-            Ok((pack_any(&dto.build(false)?), false))
+            let built = dto.build(false)?;
+            Ok((
+                pack_raw_any(
+                    "v2ray.core.proxy.shadowsocks2022.ServerConfig",
+                    built.encode_to_vec(),
+                ),
+                false,
+            ))
         }
         "socks" => {
             let dto: SocksInboundDto = serde_json::from_slice(body)
@@ -225,8 +233,15 @@ pub fn build_v4_outbound_proxy(
         "wireguard" => {
             // Accept either canonical V5 `wireguard.outbound.Config` JSON OR ergonomic V4 WireGuard JSON.
             let reg = V5ImplementationRegistry::global()?;
-            if let Ok(v5_any) = reg.load_by_alias(v5_ctx, "outbound", "wireguard", body) {
-                return Ok(v5_any);
+            match reg.load_by_alias(v5_ctx, "outbound", "wireguard", body) {
+                Ok(v5_any) => return Ok(v5_any),
+                Err(e @ V2Error::RestrictedMode(_)) => return Err(e),
+                Err(_) => {}
+            }
+            if v5_ctx.restricted {
+                return Err(V2Error::RestrictedMode(
+                    "V4 wireguard outbound config is prohibited in restricted mode".into(),
+                ));
             }
             let dto: WireguardV4Dto = serde_json::from_slice(body).map_err(|e| {
                 V2Error::config(format!("invalid wireguard outbound settings: {e}"))
@@ -256,6 +271,7 @@ pub fn build_v4_outbound_proxy(
 // ============================================================================
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct DokodemoDto {
     address: Option<String>,
     #[serde(default)]
@@ -285,6 +301,7 @@ impl DokodemoDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FreedomDto {
     #[serde(rename = "domainStrategy", default)]
     domain_strategy: String,
@@ -347,12 +364,14 @@ impl FreedomDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct BlackholeResponseDto {
     #[serde(default)]
     r#type: String,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct BlackholeDto {
     response: Option<BlackholeResponseDto>,
 }
@@ -376,6 +395,7 @@ impl BlackholeDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct DnsOutboundDto {
     #[serde(default)]
     network: String,
@@ -405,6 +425,7 @@ impl DnsOutboundDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct LoopbackDto {
     #[serde(rename = "inboundTag", default)]
     inbound_tag: String,
@@ -473,6 +494,7 @@ struct VmessDefaultDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VmessInboundDto {
     #[serde(default)]
     clients: Vec<VmessUserDto>,
@@ -517,6 +539,7 @@ struct VmessVnextDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VmessOutboundDto {
     #[serde(default)]
     vnext: Vec<VmessVnextDto>,
@@ -578,6 +601,7 @@ struct FallbackDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VlessInboundDto {
     #[serde(default)]
     clients: Vec<VlessUserDto>,
@@ -650,6 +674,7 @@ struct VlessVnextDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VlessOutboundDto {
     #[serde(default)]
     vnext: Vec<VlessVnextDto>,
@@ -707,6 +732,7 @@ struct TrojanUserDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct TrojanInboundDto {
     #[serde(default)]
     clients: Vec<TrojanUserDto>,
@@ -771,6 +797,7 @@ struct TrojanServerTargetDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct TrojanOutboundDto {
     #[serde(default)]
     servers: Vec<TrojanServerTargetDto>,
@@ -814,12 +841,38 @@ impl TrojanOutboundDto {
 
 fn parse_ss_cipher(method: &str) -> V2Result<SsCipherType> {
     match method.trim().to_ascii_lowercase().as_str() {
-        "aes-128-gcm" | "aead_aes_128_gcm" => Ok(SsCipherType::Aes128Gcm),
-        "aes-256-gcm" | "aead_aes_256_gcm" => Ok(SsCipherType::Aes256Gcm),
-        "chacha20-poly1305" | "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" => {
-            Ok(SsCipherType::Chacha20Poly1305)
+        "aes-128-gcm" | "aes_128_gcm" | "aead_aes_128_gcm" | "aead-aes-128-gcm" => {
+            Ok(SsCipherType::Aes128Gcm)
         }
+        "aes-256-gcm" | "aes_256_gcm" | "aead_aes_256_gcm" | "aead-aes-256-gcm" => {
+            Ok(SsCipherType::Aes256Gcm)
+        }
+        "chacha20-poly1305"
+        | "chacha20_poly1305"
+        | "chacha20-ietf-poly1305"
+        | "chacha20_ietf_poly1305"
+        | "aead_chacha20_poly1305"
+        | "aead-chacha20-poly1305"
+        | "aead_chacha20_ietf_poly1305" => Ok(SsCipherType::Chacha20Poly1305),
         "none" | "plain" => Ok(SsCipherType::None),
+        "xchacha20-poly1305"
+        | "xchacha20_poly1305"
+        | "xchacha20-ietf-poly1305"
+        | "xchacha20_ietf_poly1305"
+        | "aes-128-cfb"
+        | "aes_128_cfb"
+        | "aes-192-cfb"
+        | "aes_192_cfb"
+        | "aes-256-cfb"
+        | "aes_256_cfb"
+        | "aes-128-ctr"
+        | "aes_128_ctr"
+        | "aes-256-ctr"
+        | "aes_256_ctr"
+        | "rc4-md5"
+        | "rc4_md5" => Err(V2Error::Unsupported(format!(
+            "legacy/non-V2Ray-v5 Shadowsocks cipher `{method}` is not supported; use AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, or Shadowsocks-2022"
+        ))),
         other => Err(V2Error::config(format!(
             "unknown Shadowsocks cipher method `{other}`"
         ))),
@@ -827,6 +880,7 @@ fn parse_ss_cipher(method: &str) -> V2Result<SsCipherType> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ShadowsocksInboundDto {
     #[serde(default)]
     method: String,
@@ -889,6 +943,7 @@ struct ShadowsocksServerTargetDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ShadowsocksOutboundDto {
     #[serde(default)]
     servers: Vec<ShadowsocksServerTargetDto>,
@@ -943,11 +998,12 @@ struct Ss2022ServerItem {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Shadowsocks2022Dto {
     #[serde(default)]
     method: String,
-    /// Accepts base64 PSK or SIP022 `ipsk1:ipsk2:psk` string (`psk` or `password` alias).
-    #[serde(default, alias = "password")]
+    /// Accepts base64 PSK or SIP022 `ipsk1:ipsk2:psk` string (`psk`, `key`, or `password` alias).
+    #[serde(default, alias = "password", alias = "key")]
     psk: String,
     #[serde(default)]
     ipsk: Vec<String>,
@@ -1042,6 +1098,7 @@ struct UserPassDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct SocksInboundDto {
     #[serde(default)]
     auth: String,
@@ -1093,6 +1150,7 @@ struct SocksRemoteDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct SocksOutboundDto {
     #[serde(default)]
     servers: Vec<SocksRemoteDto>,
@@ -1143,6 +1201,7 @@ impl SocksOutboundDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct HttpInboundDto {
     #[serde(default)]
     timeout: u32,
@@ -1180,6 +1239,7 @@ struct HttpRemoteDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct HttpOutboundDto {
     #[serde(default)]
     servers: Vec<HttpRemoteDto>,
@@ -1215,6 +1275,7 @@ impl HttpOutboundDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Hysteria2InboundDto {
     #[serde(rename = "packetEncoding", default)]
     packet_encoding: String,
@@ -1240,6 +1301,7 @@ struct Hysteria2ServerTargetDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Hysteria2OutboundDto {
     #[serde(default)]
     servers: Vec<Hysteria2ServerTargetDto>,
@@ -1273,6 +1335,7 @@ impl Hysteria2OutboundDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VliteInboundDto {
     #[serde(default)]
     password: String,
@@ -1306,6 +1369,7 @@ impl VliteInboundDto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct VliteOutboundDto {
     address: Option<String>,
     #[serde(default)]
@@ -1361,6 +1425,7 @@ struct WireguardPeerV4Dto {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct WireguardV4Dto {
     #[serde(rename = "secretKey", alias = "privateKey", default)]
     secret_key: String,

@@ -14,7 +14,6 @@ v2ray-core.workspace = true
 v2ray-proto.workspace = true
 v2ray-transport.workspace = true
 
-arc-swap.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
 futures.workspace = true

@@ -20,11 +20,28 @@ pub struct UdpTransport;
 pub struct OsUdpPacketConn {
     socket: Arc<UdpSocket>,
     instance: InstanceHandle,
+    skip_dns_resolve: bool,
 }
 
 impl OsUdpPacketConn {
     pub fn new(socket: Arc<UdpSocket>, instance: InstanceHandle) -> Self {
-        Self { socket, instance }
+        Self {
+            socket,
+            instance,
+            skip_dns_resolve: false,
+        }
+    }
+
+    pub fn with_skip_dns_resolve(
+        socket: Arc<UdpSocket>,
+        instance: InstanceHandle,
+        skip_dns_resolve: bool,
+    ) -> Self {
+        Self {
+            socket,
+            instance,
+            skip_dns_resolve,
+        }
     }
 }
 
@@ -34,7 +51,10 @@ impl PacketConn for OsUdpPacketConn {
         let target = if let Some(sa) = dest.to_socket_addr() {
             sa
         } else {
-            let resolved = sockopt::resolve_destination_addrs(dest, &self.instance).await?;
+            let mut ctx = SessionContext::new();
+            ctx.content.skip_dns_resolve = self.skip_dns_resolve;
+            let resolved =
+                sockopt::resolve_destination_addrs_with_ctx(&ctx, dest, &self.instance).await?;
             *resolved
                 .first()
                 .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{dest}`")))?
@@ -98,6 +118,10 @@ impl TransportPlugin for UdpTransport {
         "udp"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -112,7 +136,8 @@ impl TransportPlugin for UdpTransport {
         }
 
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
-        let resolved = sockopt::resolve_destination_addrs(&udp_dest, instance).await?;
+        let resolved =
+            sockopt::resolve_destination_addrs_with_ctx(ctx, &udp_dest, instance).await?;
         let target = *resolved
             .first()
             .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{udp_dest}`")))?;
@@ -158,9 +183,10 @@ impl TransportPlugin for UdpTransport {
         let bind_sa = bind_local
             .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         let udp = sockopt::bind_udp_with_sockopt(bind_sa, false, sock_cfg, ctx.sockopt.mark)?;
-        Ok(Box::new(OsUdpPacketConn::new(
+        Ok(Box::new(OsUdpPacketConn::with_skip_dns_resolve(
             Arc::new(udp),
             instance.clone(),
+            ctx.content.skip_dns_resolve,
         )))
     }
 
@@ -185,7 +211,14 @@ impl TransportPlugin for UdpTransport {
         let loop_cancel = cancel.clone();
         let recv_sock = Arc::clone(&udp);
 
+        // REV-P0-09: Defer the first `recv_from` briefly so the caller receives `(handle, pkt_conn)`
+        // and stores `pkt_conn` into its shared holder before `on_packet` can fire on another worker
+        // thread. Any datagrams arriving during this 1ms window remain safely buffered in OS SO_RCVBUF.
         tokio::spawn(async move {
+            tokio::select! {
+                _ = loop_cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
             let mut buf = vec![0u8; 65536];
             loop {
                 #[cfg(target_os = "linux")]

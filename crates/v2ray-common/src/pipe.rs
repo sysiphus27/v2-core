@@ -1,6 +1,7 @@
 use crate::buf::{multi_buffer_from_slice, multi_buffer_len, IoBuffer, MultiBuffer};
 use crate::error::{V2Error, V2Result};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
@@ -46,7 +47,38 @@ struct PipeInner {
     limit: Option<usize>,
     discard_overflow: bool,
     reader_waker: Option<Waker>,
-    writer_waker: Option<Waker>,
+    writer_wakers: SmallVec<[Waker; 4]>,
+    close_wakers: SmallVec<[Waker; 2]>,
+}
+
+impl PipeInner {
+    #[inline]
+    fn register_writer_waker(&mut self, waker: &Waker) {
+        if !self.writer_wakers.iter().any(|w| w.will_wake(waker)) {
+            self.writer_wakers.push(waker.clone());
+        }
+    }
+
+    #[inline]
+    fn register_close_waker(&mut self, waker: &Waker) {
+        if !self.close_wakers.iter().any(|w| w.will_wake(waker)) {
+            self.close_wakers.push(waker.clone());
+        }
+    }
+
+    #[inline]
+    fn wake_all_writers(&mut self) {
+        for w in self.writer_wakers.drain(..) {
+            w.wake();
+        }
+    }
+
+    #[inline]
+    fn wake_all_closed(&mut self) {
+        for w in self.close_wakers.drain(..) {
+            w.wake();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -69,7 +101,8 @@ pub fn pipe(opts: PipeOptions) -> (PipeReader, PipeWriter) {
         limit: opts.size_limit,
         discard_overflow: opts.discard_overflow,
         reader_waker: None,
-        writer_waker: None,
+        writer_wakers: SmallVec::new(),
+        close_wakers: SmallVec::new(),
     }));
     (PipeReader(Arc::clone(&inner)), PipeWriter(inner))
 }
@@ -104,9 +137,7 @@ impl PipeReader {
         if !g.buf.is_empty() {
             let out = std::mem::take(&mut g.buf);
             g.byte_len = 0;
-            if let Some(w) = g.writer_waker.take() {
-                w.wake();
-            }
+            g.wake_all_writers();
             return Poll::Ready(Ok(Some(out)));
         }
         if g.state == PipeState::Closed {
@@ -125,9 +156,8 @@ impl PipeReader {
             if let Some(w) = g.reader_waker.take() {
                 w.wake();
             }
-            if let Some(w) = g.writer_waker.take() {
-                w.wake();
-            }
+            g.wake_all_writers();
+            g.wake_all_closed();
         }
     }
 }
@@ -156,7 +186,7 @@ impl PipeWriter {
                     slot.take();
                     return Poll::Ready(Ok(false));
                 }
-                g.writer_waker = Some(cx.waker().clone());
+                g.register_writer_waker(cx.waker());
                 return Poll::Pending;
             }
             let was_non_empty = g.byte_len > 0;
@@ -175,6 +205,26 @@ impl PipeWriter {
         Ok(())
     }
 
+    #[inline]
+    pub fn is_closed_or_errored(&self) -> bool {
+        self.0.lock().state != PipeState::Open
+    }
+
+    /// Resolves as soon as this pipe is closed or interrupted (enables immediate backward
+    /// cancellation in relay tasks such as `CachedReader` and `metered_pipe`).
+    pub async fn closed_or_errored(&self) {
+        poll_fn(|cx| {
+            let mut g = self.0.lock();
+            if g.state != PipeState::Open {
+                Poll::Ready(())
+            } else {
+                g.register_close_waker(cx.waker());
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
     pub fn close(&self) {
         let mut g = self.0.lock();
         if g.state == PipeState::Open {
@@ -182,9 +232,8 @@ impl PipeWriter {
             if let Some(w) = g.reader_waker.take() {
                 w.wake();
             }
-            if let Some(w) = g.writer_waker.take() {
-                w.wake();
-            }
+            g.wake_all_writers();
+            g.wake_all_closed();
         }
     }
 
@@ -197,16 +246,16 @@ impl PipeWriter {
             if let Some(w) = g.reader_waker.take() {
                 w.wake();
             }
-            if let Some(w) = g.writer_waker.take() {
-                w.wake();
-            }
+            g.wake_all_writers();
+            g.wake_all_closed();
         }
     }
 }
 
 /// Adapts a V2Ray `Link` into a standard `tokio::io::AsyncRead + AsyncWrite` byte stream.
+/// Closes writer and interrupts reader on `Drop` so dropped streams never leave peers hanging.
 pub struct LinkAsyncStream {
-    link: Link,
+    link: Option<Link>,
     pending_read: MultiBuffer,
     chunk_idx: usize,
 }
@@ -214,14 +263,25 @@ pub struct LinkAsyncStream {
 impl LinkAsyncStream {
     pub fn new(link: Link) -> Self {
         Self {
-            link,
+            link: Some(link),
             pending_read: MultiBuffer::new(),
             chunk_idx: 0,
         }
     }
 
-    pub fn into_inner(self) -> Link {
+    pub fn into_inner(mut self) -> Link {
         self.link
+            .take()
+            .expect("LinkAsyncStream::into_inner called on valid stream")
+    }
+}
+
+impl Drop for LinkAsyncStream {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.writer.close();
+            link.reader.interrupt();
+        }
     }
 }
 
@@ -237,14 +297,20 @@ impl AsyncRead for LinkAsyncStream {
         while self.chunk_idx >= self.pending_read.len() {
             self.pending_read.clear();
             self.chunk_idx = 0;
-            match self.link.reader.poll_read_multi_buffer(cx) {
+            let Some(link) = self.link.as_ref() else {
+                return Poll::Ready(Ok(()));
+            };
+            match link.reader.poll_read_multi_buffer(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(Some(mb))) => {
                     self.pending_read = mb;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )));
                 }
             }
         }
@@ -270,15 +336,24 @@ impl AsyncWrite for LinkAsyncStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut g = self.link.writer.0.lock();
+        let Some(link) = self.link.as_ref() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipe closed",
+            )));
+        };
+        let mut g = link.writer.0.lock();
         if g.state != PipeState::Open {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed")));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipe closed",
+            )));
         }
         if g.limit.is_some_and(|lim| g.byte_len > lim) {
             if g.discard_overflow {
                 return Poll::Ready(Ok(buf.len()));
             }
-            g.writer_waker = Some(cx.waker().clone());
+            g.register_writer_waker(cx.waker());
             return Poll::Pending;
         }
         let mb = multi_buffer_from_slice(buf);
@@ -295,7 +370,9 @@ impl AsyncWrite for LinkAsyncStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.link.writer.close();
+        if let Some(link) = self.link.as_ref() {
+            link.writer.close();
+        }
         Poll::Ready(Ok(()))
     }
 }

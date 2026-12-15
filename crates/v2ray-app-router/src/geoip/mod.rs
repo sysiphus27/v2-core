@@ -231,10 +231,11 @@ fn merge_u128_intervals(ranges: &mut Vec<(u128, u128)>) -> Vec<(u128, u128)> {
     out
 }
 
-/// Process-wide GeoIP range set deduplication pool keyed by normalized country code.
-/// Ensures `geoip:cn` and `geoip:!cn` share a single `Arc<IpRangeSet>`.
-fn global_geoip_cache() -> &'static DashMap<Arc<str>, Weak<IpRangeSet>> {
-    static CACHE: OnceLock<DashMap<Arc<str>, Weak<IpRangeSet>>> = OnceLock::new();
+/// Process-wide GeoIP range set deduplication pool keyed by `(file_path, normalized_code)`.
+/// Ensures `geoip:cn` and `geoip:!cn` from the same file share a single `Arc<IpRangeSet>`
+/// without colliding across custom external `.dat` files (`ext:custom.dat:cn` vs `geoip.dat:cn`).
+fn global_geoip_cache() -> &'static DashMap<(Arc<str>, Arc<str>), Weak<IpRangeSet>> {
+    static CACHE: OnceLock<DashMap<(Arc<str>, Arc<str>), Weak<IpRangeSet>>> = OnceLock::new();
     CACHE.get_or_init(DashMap::new)
 }
 
@@ -245,18 +246,24 @@ pub fn get_or_build_geoip_set(geo: &GeoIp) -> V2Result<(Arc<IpRangeSet>, bool)> 
         geo.code.as_str()
     };
     let key_code = raw_code.trim().to_ascii_uppercase();
+    let key_file = if geo.file_path.trim().is_empty() {
+        "geoip.dat"
+    } else {
+        geo.file_path.trim()
+    };
 
     if !key_code.is_empty() && !geo.cidr.is_empty() {
         let cache = global_geoip_cache();
-        if let Some(existing_weak) = cache.get(key_code.as_str()) {
+        let cache_key = (Arc::from(key_file), Arc::from(key_code.as_str()));
+        if let Some(existing_weak) = cache.get(&cache_key) {
             if let Some(strong) = existing_weak.value().upgrade() {
                 return Ok((strong, geo.inverse_match));
             }
         }
         let built = Arc::new(IpRangeSet::from_proto_cidrs(&geo.cidr)?);
-        let mut entry = cache.entry(Arc::from(key_code.as_str())).or_insert_with(|| {
-            Arc::downgrade(&built)
-        });
+        let mut entry = cache
+            .entry(cache_key)
+            .or_insert_with(|| Arc::downgrade(&built));
         if let Some(strong) = entry.value().upgrade() {
             return Ok((strong, geo.inverse_match));
         }

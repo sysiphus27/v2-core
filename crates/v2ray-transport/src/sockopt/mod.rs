@@ -45,11 +45,11 @@ fn set_raw_int_sockopt<Fd: std::os::fd::AsRawFd>(
     }
 }
 
-/// Resolve a `Destination` to one or more concrete `SocketAddr`s via `DnsClient` (if registered on `InstanceHandle`)
-/// or `tokio::net::lookup_host` fallback.
-pub async fn resolve_destination_addrs(
+async fn resolve_destination_addrs_inner(
     dest: &Destination,
     instance: &InstanceHandle,
+    skip_dns_resolve: bool,
+    ip_opt: IpOption,
 ) -> V2Result<Vec<SocketAddr>> {
     match &dest.address {
         Address::Ip(ip) => Ok(vec![SocketAddr::new(*ip, dest.port)]),
@@ -57,17 +57,23 @@ pub async fn resolve_destination_addrs(
             if let Ok(ip) = domain.parse::<IpAddr>() {
                 return Ok(vec![SocketAddr::new(ip, dest.port)]);
             }
-            if let Some(dns) = instance.get_feature::<dyn DnsClient>() {
-                let ips = dns.lookup_ip(domain, IpOption::default()).await?;
-                if !ips.is_empty() {
-                    return Ok(ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, dest.port))
-                        .collect());
+            if !skip_dns_resolve {
+                if let Some(dns) = instance.get_feature::<dyn DnsClient>() {
+                    let ips = dns.lookup_ip(domain, ip_opt).await?;
+                    if !ips.is_empty() {
+                        return Ok(ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, dest.port))
+                            .collect());
+                    }
                 }
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_ref(), dest.port))
                 .await?
+                .filter(|a| match a.ip() {
+                    IpAddr::V4(_) => ip_opt.ipv4_enable,
+                    IpAddr::V6(_) => ip_opt.ipv6_enable,
+                })
                 .collect();
             if addrs.is_empty() {
                 return Err(V2Error::NotFound(format!(
@@ -77,6 +83,44 @@ pub async fn resolve_destination_addrs(
             Ok(addrs)
         }
     }
+}
+
+/// Resolve a `Destination` to one or more concrete `SocketAddr`s via `DnsClient` (if registered on `InstanceHandle`)
+/// or `tokio::net::lookup_host` fallback.
+pub async fn resolve_destination_addrs(
+    dest: &Destination,
+    instance: &InstanceHandle,
+) -> V2Result<Vec<SocketAddr>> {
+    resolve_destination_addrs_inner(dest, instance, false, IpOption::default()).await
+}
+
+/// Resolve a `Destination` honoring `ctx.content.skip_dns_resolve` and `__v2ray.domain_strategy`:
+/// when `skip_dns_resolve` is `true`, resolves directly via OS `tokio::net::lookup_host` without
+/// re-entering `DnsClient` (preventing DNS self-recursion deadlock).
+pub async fn resolve_destination_addrs_with_ctx(
+    ctx: &SessionContext,
+    dest: &Destination,
+    instance: &InstanceHandle,
+) -> V2Result<Vec<SocketAddr>> {
+    let ip_opt = match ctx
+        .content
+        .attributes
+        .get("__v2ray.domain_strategy")
+        .map(String::as_str)
+    {
+        Some("UseIP4") => IpOption {
+            ipv4_enable: true,
+            ipv6_enable: false,
+            fake_enable: false,
+        },
+        Some("UseIP6") => IpOption {
+            ipv4_enable: false,
+            ipv6_enable: true,
+            fake_enable: false,
+        },
+        _ => IpOption::default(),
+    };
+    resolve_destination_addrs_inner(dest, instance, ctx.content.skip_dns_resolve, ip_opt).await
 }
 
 /// Create a non-blocking `socket2::Socket` for TCP, attempting Linux `IPPROTO_MPTCP` (`Protocol::from(262)`)
@@ -375,7 +419,7 @@ pub async fn dial_tcp_with_sockopt(
     cfg: Option<&SocketConfig>,
     instance: &InstanceHandle,
 ) -> V2Result<TcpStream> {
-    let addrs = resolve_destination_addrs(dest, instance).await?;
+    let addrs = resolve_destination_addrs_with_ctx(ctx, dest, instance).await?;
     let mut last_err = None;
 
     for target in addrs {
@@ -550,6 +594,11 @@ fn get_linux_so_original_dst<T>(_fd: &T) -> Option<SocketAddr> {
     None
 }
 
+/// Properly aligned ancillary control message buffer for `libc::recvmsg` / `CMSG_FIRSTHDR`.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+struct AlignedCmsgBuf([u8; 128]);
+
 /// Receive a UDP datagram along with its `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR` ancillary address when available.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -565,14 +614,14 @@ pub fn try_recv_udp_with_orig_dst(
             iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
             iov_len: buf.len(),
         };
-        let mut cmsg_buf = [0u8; 128];
+        let mut cmsg_buf = AlignedCmsgBuf([0u8; 128]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast::<libc::c_void>();
         msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = cmsg_buf.len();
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_buf.0.len();
 
         let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
         if n < 0 {
@@ -582,33 +631,63 @@ pub fn try_recv_udp_with_orig_dst(
         let src_addr = sockaddr_storage_to_socket_addr(&src_storage, msg.msg_namelen)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid UDP source sockaddr"))?;
 
+        let cmsg_start = cmsg_buf.0.as_ptr() as usize;
+        let cmsg_valid_len = (msg.msg_controllen as usize).min(cmsg_buf.0.len());
+        let cmsg_end = cmsg_start + cmsg_valid_len;
+        let req_v4_len =
+            unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as _) } as usize;
+        let req_v6_len =
+            unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as _) } as usize;
+
         let mut orig_dst = None;
         let mut cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg_ptr.is_null() {
-            let cmsg = unsafe { &*cmsg_ptr };
-            let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) };
-            if cmsg.cmsg_level == libc::SOL_IP && cmsg.cmsg_type == libc::IP_ORIGDSTADDR {
-                let sin: libc::sockaddr_in =
-                    unsafe { std::ptr::read_unaligned(data_ptr.cast::<libc::sockaddr_in>()) };
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let port = u16::from_be(sin.sin_port);
-                orig_dst = Some(Destination::from_socket_addr(
-                    Network::Udp,
-                    SocketAddr::new(IpAddr::V4(ip), port),
-                ));
+            let ptr_addr = cmsg_ptr as usize;
+            if ptr_addr < cmsg_start
+                || ptr_addr.saturating_add(std::mem::size_of::<libc::cmsghdr>()) > cmsg_end
+            {
                 break;
+            }
+            let cmsg = unsafe { &*cmsg_ptr };
+            let cmsg_len = cmsg.cmsg_len as usize;
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) };
+            let data_addr = data_ptr as usize;
+
+            if cmsg.cmsg_level == libc::SOL_IP && cmsg.cmsg_type == libc::IP_ORIGDSTADDR {
+                if cmsg_len >= req_v4_len
+                    && data_addr >= cmsg_start
+                    && data_addr.saturating_add(std::mem::size_of::<libc::sockaddr_in>())
+                        <= cmsg_end
+                {
+                    let sin: libc::sockaddr_in =
+                        unsafe { std::ptr::read_unaligned(data_ptr.cast::<libc::sockaddr_in>()) };
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let port = u16::from_be(sin.sin_port);
+                    orig_dst = Some(Destination::from_socket_addr(
+                        Network::Udp,
+                        SocketAddr::new(IpAddr::V4(ip), port),
+                    ));
+                    break;
+                }
             } else if cmsg.cmsg_level == libc::SOL_IPV6
                 && cmsg.cmsg_type == libc::IPV6_ORIGDSTADDR
             {
-                let sin6: libc::sockaddr_in6 =
-                    unsafe { std::ptr::read_unaligned(data_ptr.cast::<libc::sockaddr_in6>()) };
-                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                let port = u16::from_be(sin6.sin6_port);
-                orig_dst = Some(Destination::from_socket_addr(
-                    Network::Udp,
-                    SocketAddr::new(IpAddr::V6(ip), port),
-                ));
-                break;
+                if cmsg_len >= req_v6_len
+                    && data_addr >= cmsg_start
+                    && data_addr.saturating_add(std::mem::size_of::<libc::sockaddr_in6>())
+                        <= cmsg_end
+                {
+                    let sin6: libc::sockaddr_in6 = unsafe {
+                        std::ptr::read_unaligned(data_ptr.cast::<libc::sockaddr_in6>())
+                    };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    orig_dst = Some(Destination::from_socket_addr(
+                        Network::Udp,
+                        SocketAddr::new(IpAddr::V6(ip), port),
+                    ));
+                    break;
+                }
             }
             cmsg_ptr = unsafe { libc::CMSG_NXTHDR(&msg, cmsg_ptr) };
         }
@@ -705,5 +784,66 @@ mod tests {
         let (server, _) = accept_res.unwrap();
         assert_eq!(client.peer_addr().unwrap(), addr);
         assert_eq!(server.local_addr().unwrap(), addr);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_aligned_cmsg_buf_alignment() {
+        assert!(std::mem::align_of::<AlignedCmsgBuf>() >= std::mem::align_of::<libc::cmsghdr>());
+        assert!(std::mem::align_of::<AlignedCmsgBuf>() >= 8);
+    }
+
+    #[tokio::test]
+    async fn test_skip_dns_resolve_bypasses_dns_client_feature() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct SentinelDns(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl v2ray_core::Feature for SentinelDns {
+            fn name(&self) -> &'static str {
+                "sentinel-dns"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DnsClient for SentinelDns {
+            async fn lookup_ip(&self, _domain: &str, _option: IpOption) -> V2Result<Vec<IpAddr>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))])
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reg = Arc::new(v2ray_core::ComponentRegistry::new());
+        let inst = v2ray_core::Instance::new(Default::default(), reg)
+            .await
+            .unwrap();
+        let sentinel = Arc::new(SentinelDns(Arc::clone(&calls)));
+        let dns_feat: Arc<dyn DnsClient> = sentinel.clone();
+        let life_feat: Arc<dyn v2ray_core::Feature> = sentinel;
+        inst.handle()
+            .add_feature::<dyn DnsClient>(dns_feat, life_feat)
+            .unwrap();
+
+        let dest = Destination::tcp(Address::Domain(Arc::from("localhost")), 443);
+
+        // 1. Default ctx (`skip_dns_resolve == false`) uses registered `DnsClient`
+        let ctx_normal = SessionContext::new();
+        let addrs_dns = resolve_destination_addrs_with_ctx(&ctx_normal, &dest, &inst.handle())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(addrs_dns, vec!["198.51.100.99:443".parse().unwrap()]);
+
+        // 2. `skip_dns_resolve == true` bypasses `DnsClient` and uses OS `lookup_host`
+        let mut ctx_skip = SessionContext::new();
+        ctx_skip.content.skip_dns_resolve = true;
+        let addrs_os = resolve_destination_addrs_with_ctx(&ctx_skip, &dest, &inst.handle())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1); // NOT incremented!
+        assert!(addrs_os.iter().any(|sa| sa.ip().is_loopback() && sa.port() == 443));
     }
 }

@@ -33,7 +33,7 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -685,11 +685,14 @@ impl VliteSessionCrypto {
         Ok(out_packets)
     }
 
-    /// Process an incoming outer UDP datagram.
-    /// Returns `Ok(Some((target_dest, payload)))` when a complete, authentic, non-replayed data
-    /// packet has been decoded (or reconstructed via Reed-Solomon FEC).
+    /// Process an incoming outer UDP datagram (parses `ArmoredFrame` once and dispatches to `decode_armored_frame`).
     pub fn decode_datagram(&self, raw_udp: &[u8]) -> V2Result<DecodedVliteEvent> {
         let armored = self.codec.open_frame(raw_udp)?;
+        self.decode_armored_frame(armored)
+    }
+
+    /// Process an already-opened `ArmoredFrame` without decrypting the outer armor layer twice (`REV-P0-26`).
+    pub fn decode_armored_frame(&self, armored: ArmoredFrame) -> V2Result<DecodedVliteEvent> {
         match armored.pkt_type {
             VlitePacketType::HandshakeInit => Ok(DecodedVliteEvent::HandshakeInit {
                 session_id: armored.session_id,
@@ -749,12 +752,14 @@ impl VliteSessionCrypto {
                 {
                     let mut g = self.rx_state.lock();
                     g.last_seen = Instant::now();
-                    if g.replay_windows.len() > 8 && !g.replay_windows.contains_key(&armored.epoch)
+                    if g.replay_windows.len() >= 8 && !g.replay_windows.contains_key(&armored.epoch)
                     {
-                        g.replay_windows.clear();
+                        if let Some(oldest_epoch) = g.replay_windows.keys().copied().min() {
+                            g.replay_windows.remove(&oldest_epoch);
+                        }
                     }
                     let win = g.replay_windows.entry(armored.epoch).or_default();
-                    if !win.accept(seq) {
+                    if !win.check(seq) {
                         return Err(V2Error::crypto("VLite replay packet rejected"));
                     }
                 }
@@ -819,6 +824,36 @@ async fn read_framed_datagram<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some(buf))
 }
 
+async fn write_vlite_packet<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    pkt: &[u8],
+    raw_udp: bool,
+) -> V2Result<()> {
+    if raw_udp {
+        writer.write_all(pkt).await?;
+        writer.flush().await?;
+        Ok(())
+    } else {
+        write_framed_datagram(writer, pkt).await
+    }
+}
+
+async fn read_vlite_packet<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    raw_udp: bool,
+) -> V2Result<Option<Vec<u8>>> {
+    if raw_udp {
+        let n = reader.read(buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(buf[..n].to_vec()))
+    } else {
+        read_framed_datagram(reader).await
+    }
+}
+
 // ============================================================================
 // `VliteInbound` (`v2ray.core.proxy.vlite.inbound.UDPProtocolConfig`)
 // ============================================================================
@@ -832,7 +867,7 @@ pub struct VliteInbound {
     instance: InstanceHandle,
 }
 
-type DashSessions = Arc<Mutex<HashMap<u32, Arc<VliteSessionCrypto>>>>;
+type DashSessions = Arc<Mutex<HashMap<u32, (Arc<VliteSessionCrypto>, Instant)>>>;
 
 impl VliteInbound {
     pub fn new(cfg: &InboundUdpProtocolConfig, instance: InstanceHandle) -> V2Result<Self> {
@@ -861,11 +896,22 @@ impl VliteInbound {
 
     fn get_or_create_session(&self, session_id: u32) -> Arc<VliteSessionCrypto> {
         let mut g = self.sessions.lock();
-        if let Some(s) = g.get(&session_id) {
+        let now = Instant::now();
+        if let Some((s, last_seen)) = g.get_mut(&session_id) {
+            *last_seen = now;
             return Arc::clone(s);
         }
         if g.len() >= 1024 {
-            g.clear();
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < VLITE_DEFAULT_IDLE_TIMEOUT);
+            if g.len() >= 1024 {
+                if let Some(oldest_id) = g
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    g.remove(&oldest_id);
+                }
+            }
         }
         let created = Arc::new(VliteSessionCrypto::new(
             self.codec.clone(),
@@ -874,7 +920,7 @@ impl VliteInbound {
             self.enable_stabilization,
             self.enable_renegotiation,
         ));
-        g.insert(session_id, Arc::clone(&created));
+        g.insert(session_id, (Arc::clone(&created), now));
         created
     }
 }
@@ -888,7 +934,7 @@ impl InboundProxy for VliteInbound {
     async fn process(
         &self,
         mut ctx: SessionContext,
-        _network: Network,
+        network: Network,
         conn: BoxedTransportStream,
         meta: ConnectionMeta,
         dispatcher: Arc<dyn Dispatcher>,
@@ -897,9 +943,13 @@ impl InboundProxy for VliteInbound {
             let mut info = InboundSessionInfo::new("vlite-in");
             info.source = meta
                 .remote_addr
-                .map(|sa| Destination::from_socket_addr(Network::Udp, sa));
+                .map(|sa| Destination::from_socket_addr(network, sa));
             ctx.inbound = Some(info);
         }
+
+        // `REV-P0-26`: On `Network::Udp` (`UdpSessionStream` from `UdpWorker`), read and write
+        // raw UDP datagrams directly with NO 2-byte length prefix!
+        let raw_udp = network == Network::Udp;
 
         let policy = self.policy();
         let idle_timeout = policy
@@ -908,18 +958,21 @@ impl InboundProxy for VliteInbound {
             .max(VLITE_DEFAULT_IDLE_TIMEOUT);
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(idle_timeout, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
 
         let (mut reader, writer) = tokio::io::split(conn);
         let writer = Arc::new(AsyncMutex::new(writer));
         let active_session: Arc<Mutex<Option<Arc<VliteSessionCrypto>>>> =
             Arc::new(Mutex::new(None));
 
+        let (relay, mut resp_rx) =
+            InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, PacketAddrType::Packet);
+
         let tx_writer = Arc::clone(&writer);
         let tx_sess_holder = Arc::clone(&active_session);
         let tx_timer = timer.clone();
-        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<(Destination, Vec<u8>)>();
-
-        let downlink_task = tokio::spawn(async move {
+        let hc_down = Arc::clone(&half_closed);
+        let downlink = async {
             while let Some((src_dest, payload)) = resp_rx.recv().await {
                 let maybe_sess = tx_sess_holder.lock().clone();
                 let Some(sess) = maybe_sess else {
@@ -929,38 +982,34 @@ impl InboundProxy for VliteInbound {
                     tx_timer.update();
                     let mut wg = tx_writer.lock().await;
                     for pkt in packets {
-                        if write_framed_datagram(&mut *wg, &pkt).await.is_err() {
-                            return;
-                        }
+                        write_vlite_packet(&mut *wg, &pkt, raw_udp).await?;
                     }
                 }
             }
-        });
+            hc_down.store(true, Ordering::Release);
+            tx_timer.set_timeout(policy.timeouts.uplink_only);
+            Ok::<(), V2Error>(())
+        };
 
-        let relay = InboundUdpRelay::new(
-            ctx.clone(),
-            dispatcher,
-            PacketAddrType::Packet,
-            move |src, data| {
-                let _ = resp_tx.send((src, data));
-            },
-        );
-
+        let t_up = timer.clone();
+        let hc_up = Arc::clone(&half_closed);
         let uplink = async {
-            while let Some(raw_pkt) = read_framed_datagram(&mut reader).await? {
-                timer.update();
-                let header_peek = match self.codec.open_frame(&raw_pkt) {
+            let mut rx_buf = vec![0u8; 65_536];
+            while let Some(raw_pkt) = read_vlite_packet(&mut reader, &mut rx_buf, raw_udp).await? {
+                t_up.update();
+                // Single-pass outer frame open (`REV-P0-26`: eliminates double `open_frame` decryption!)
+                let armored = match self.codec.open_frame(&raw_pkt) {
                     Ok(f) => f,
                     Err(_) => continue, // Silently drop malformed / wrong-password probes
                 };
-                let sess = self.get_or_create_session(header_peek.session_id);
+                let sess = self.get_or_create_session(armored.session_id);
                 *active_session.lock() = Some(Arc::clone(&sess));
 
-                match sess.decode_datagram(&raw_pkt) {
+                match sess.decode_armored_frame(armored) {
                     Ok(DecodedVliteEvent::HandshakeInit { challenge, .. }) => {
                         if let Ok(ack) = sess.build_handshake_ack(&challenge) {
                             let mut wg = writer.lock().await;
-                            write_framed_datagram(&mut *wg, &ack).await?;
+                            write_vlite_packet(&mut *wg, &ack, raw_udp).await?;
                         }
                     }
                     Ok(DecodedVliteEvent::Data {
@@ -972,16 +1021,25 @@ impl InboundProxy for VliteInbound {
                     Err(_) => continue,
                 }
             }
+            relay.close_uplinks().await;
+            hc_up.store(true, Ordering::Release);
+            t_up.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
-            res = uplink => res,
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
+            res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
         };
         timer.cancel();
-        downlink_task.abort();
+        drop(relay);
         outcome
     }
 }
@@ -992,7 +1050,7 @@ impl InboundProxy for VliteInbound {
 
 enum VliteUnderlay {
     Datagram(BoxedPacketConn, Destination),
-    FramedStream(BoxedTransportStream),
+    RawUdpStream(BoxedTransportStream),
 }
 
 pub struct VliteOutbound {
@@ -1045,7 +1103,7 @@ impl VliteOutbound {
             return Ok(VliteUnderlay::Datagram(pc, self.server_dest.clone()));
         }
         let (stream, _meta) = dialer.dial(ctx, self.server_dest.clone()).await?;
-        Ok(VliteUnderlay::FramedStream(stream))
+        Ok(VliteUnderlay::RawUdpStream(stream))
     }
 }
 
@@ -1079,6 +1137,7 @@ impl OutboundProxy for VliteOutbound {
             .max(VLITE_DEFAULT_IDLE_TIMEOUT);
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(idle_timeout, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
 
         let underlay = self.open_underlay(ctx, dialer).await?;
         let hs_pkt = crypto.build_handshake_init()?;
@@ -1100,13 +1159,15 @@ impl OutboundProxy for VliteOutbound {
                 let srv_tx = srv_dest.clone();
                 let crypto_tx = Arc::clone(&crypto);
                 let t_up = timer.clone();
+                let hc_up = Arc::clone(&half_closed);
                 let reader = link.reader.clone();
                 let target_clone = target.clone();
                 let is_pa = packet_addr_adapter.is_some();
-                let mut pa_up = packet_addr_adapter;
+                let pa_down = packet_addr_adapter.clone();
+                let pa_up = packet_addr_adapter;
 
                 let uplink = async move {
-                    if let Some(ref mut pa) = pa_up {
+                    if let Some(ref pa) = pa_up {
                         while let Some((dst_sa, payload)) = pa.recv_packet().await? {
                             t_up.update();
                             let dst = Destination::from_socket_addr(Network::Udp, dst_sa);
@@ -1131,14 +1192,16 @@ impl OutboundProxy for VliteOutbound {
                             }
                         }
                     }
+                    hc_up.store(true, Ordering::Release);
+                    t_up.set_timeout(policy.timeouts.downlink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 let pc_rx = Arc::clone(&pc);
                 let crypto_rx = Arc::clone(&crypto);
                 let t_down = timer.clone();
+                let hc_down = Arc::clone(&half_closed);
                 let writer = link.writer.clone();
-                let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target);
 
                 let downlink = async move {
                     let mut buf = vec![0u8; 65_535];
@@ -1169,33 +1232,44 @@ impl OutboundProxy for VliteOutbound {
                             }
                         }
                     }
+                    writer.close();
+                    hc_down.store(true, Ordering::Release);
+                    t_down.set_timeout(policy.timeouts.uplink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 tokio::select! {
                     () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                    () = cancel.cancelled() => Err(V2Error::Timeout),
+                    () = cancel.cancelled() => {
+                        if half_closed.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(V2Error::Timeout)
+                        }
+                    }
                     res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
                 }
             }
-            VliteUnderlay::FramedStream(stream) => {
+            VliteUnderlay::RawUdpStream(stream) => {
                 let (mut s_read, mut s_write) = tokio::io::split(stream);
-                write_framed_datagram(&mut s_write, &hs_pkt).await?;
+                write_vlite_packet(&mut s_write, &hs_pkt, true).await?;
 
                 let crypto_tx = Arc::clone(&crypto);
                 let t_up = timer.clone();
+                let hc_up = Arc::clone(&half_closed);
                 let reader = link.reader.clone();
                 let target_clone = target.clone();
                 let is_pa = packet_addr_adapter.is_some();
-                let mut pa_up = packet_addr_adapter;
+                let pa_down = packet_addr_adapter.clone();
+                let pa_up = packet_addr_adapter;
 
                 let uplink = async move {
-                    if let Some(ref mut pa) = pa_up {
+                    if let Some(ref pa) = pa_up {
                         while let Some((dst_sa, payload)) = pa.recv_packet().await? {
                             t_up.update();
                             let dst = Destination::from_socket_addr(Network::Udp, dst_sa);
                             for pkt in crypto_tx.encode_datagram(&dst, &payload)? {
-                                write_framed_datagram(&mut s_write, &pkt).await?;
+                                write_vlite_packet(&mut s_write, &pkt, true).await?;
                             }
                         }
                     } else {
@@ -1210,23 +1284,26 @@ impl OutboundProxy for VliteOutbound {
                                     .clone()
                                     .unwrap_or_else(|| target_clone.clone());
                                 for pkt in crypto_tx.encode_datagram(&dst, b.as_slice())? {
-                                    write_framed_datagram(&mut s_write, &pkt).await?;
+                                    write_vlite_packet(&mut s_write, &pkt, true).await?;
                                 }
                             }
                         }
                     }
-                    let _ = s_write.shutdown().await;
+                    s_write.flush().await?;
+                    hc_up.store(true, Ordering::Release);
                     t_up.set_timeout(policy.timeouts.downlink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 let crypto_rx = Arc::clone(&crypto);
                 let t_down = timer.clone();
+                let hc_down = Arc::clone(&half_closed);
                 let writer = link.writer.clone();
-                let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target);
 
                 let downlink = async move {
-                    while let Some(raw_pkt) = read_framed_datagram(&mut s_read).await? {
+                    let mut rx_buf = vec![0u8; 65_536];
+                    while let Some(raw_pkt) = read_vlite_packet(&mut s_read, &mut rx_buf, true).await?
+                    {
                         t_down.update();
                         if let Ok(DecodedVliteEvent::Data {
                             target: src_dest,
@@ -1250,13 +1327,20 @@ impl OutboundProxy for VliteOutbound {
                         }
                     }
                     writer.close();
+                    hc_down.store(true, Ordering::Release);
                     t_down.set_timeout(policy.timeouts.uplink_only);
                     Ok::<(), V2Error>(())
                 };
 
                 tokio::select! {
                     () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                    () = cancel.cancelled() => Err(V2Error::Timeout),
+                    () = cancel.cancelled() => {
+                        if half_closed.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(V2Error::Timeout)
+                        }
+                    }
                     res = async { tokio::try_join!(uplink, downlink) } => res.map(|_| ()),
                 }
             }
@@ -1268,6 +1352,7 @@ impl OutboundProxy for VliteOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -1403,6 +1488,92 @@ mod tests {
         inbound: Arc<VliteInbound>,
     }
 
+    /// Datagram-boundary-preserving in-memory `AsyncRead + AsyncWrite` stream matching real
+    /// `UdpSessionStream` (`proxyman/inbound`), plus a `PacketConn` client end with ~20% packet loss!
+    struct MemDatagramStream {
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for MemDatagramStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Ready(Some(pkt)) => {
+                    let take = pkt.len().min(buf.remaining());
+                    buf.put_slice(&pkt[..take]);
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for MemDatagramStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            match self.tx.try_send(buf.to_vec()) {
+                Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    std::task::Poll::Ready(Ok(buf.len()))
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => std::task::Poll::Ready(
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
+                ),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct LossyMemPacketConn {
+        c2s_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        s2c_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        tx_count: AtomicU64,
+    }
+
+    #[async_trait]
+    impl v2ray_core::PacketConn for LossyMemPacketConn {
+        async fn send_to(&self, payload: &[u8], _dest: &Destination) -> V2Result<usize> {
+            let n = self.tx_count.fetch_add(1, Ordering::Relaxed) + 1;
+            // Keep packet 1 (handshake), then drop every 5th FEC shard (~20% loss)!
+            if n > 1 && n % 5 == 0 {
+                return Ok(payload.len());
+            }
+            let _ = self.c2s_tx.send(payload.to_vec()).await;
+            Ok(payload.len())
+        }
+
+        async fn recv_from(&self, buf: &mut [u8]) -> V2Result<(usize, Destination)> {
+            let mut rx = self.s2c_rx.lock().await;
+            let Some(pkt) = rx.recv().await else {
+                return Ok((0, Destination::udp(Address::localhost_v4(), 19000)));
+            };
+            let take = pkt.len().min(buf.len());
+            buf[..take].copy_from_slice(&pkt[..take]);
+            Ok((take, Destination::udp(Address::localhost_v4(), 19000)))
+        }
+    }
+
     #[async_trait]
     impl Dialer for LossyMemVliteDialer {
         async fn dial(
@@ -1410,56 +1581,33 @@ mod tests {
             _ctx: &SessionContext,
             _dest: Destination,
         ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
-            // Simulate a lossy UDP link dropping every 3rd framed datagram after handshake!
-            let (c_app, mut c_mid) = tokio::io::duplex(65536);
-            let (mut s_mid, s_app) = tokio::io::duplex(65536);
+            Err(V2Error::Unsupported("use dial_udp for raw UDP VLite test".into()))
+        }
+
+        async fn dial_udp(&self, _ctx: &SessionContext) -> V2Result<BoxedPacketConn> {
+            let (c2s_tx, c2s_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            let (s2c_tx, s2c_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            let srv_stream = MemDatagramStream {
+                rx: c2s_rx,
+                tx: s2c_tx,
+            };
             let inb = Arc::clone(&self.inbound);
             tokio::spawn(async move {
                 let _ = inb
                     .process(
                         SessionContext::with_inbound_tag("vlite-in"),
                         Network::Udp,
-                        Box::new(s_app),
+                        Box::new(srv_stream),
                         ConnectionMeta::default(),
                         Arc::new(VliteEchoDispatcher),
                     )
                     .await;
             });
-
-            tokio::spawn(async move {
-                let (mut cr, mut cw) = tokio::io::split(&mut c_mid);
-                let (mut sr, mut sw) = tokio::io::split(&mut s_mid);
-                let c2s = async {
-                    let mut count = 0usize;
-                    while let Ok(Some(pkt)) = read_framed_datagram(&mut cr).await {
-                        count += 1;
-                        // Keep packet 1 (handshake), then drop every 5th FEC shard (~20% loss)!
-                        if count > 1 && count % 5 == 0 {
-                            continue;
-                        }
-                        if write_framed_datagram(&mut sw, &pkt).await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = sw.shutdown().await;
-                };
-                let s2c = async {
-                    let mut count = 0usize;
-                    while let Ok(Some(pkt)) = read_framed_datagram(&mut sr).await {
-                        count += 1;
-                        if count > 1 && count % 5 == 0 {
-                            continue;
-                        }
-                        if write_framed_datagram(&mut cw, &pkt).await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = cw.shutdown().await;
-                };
-                tokio::join!(c2s, s2c);
-            });
-
-            Ok((Box::new(c_app), ConnectionMeta::default()))
+            Ok(Box::new(LossyMemPacketConn {
+                c2s_tx,
+                s2c_rx: AsyncMutex::new(s2c_rx),
+                tx_count: AtomicU64::new(0),
+            }))
         }
     }
 

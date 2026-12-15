@@ -51,12 +51,43 @@ const BRIDGE_JS: &str = r#"(() => {
     const cmd = JSON.parse(ev.data);
     const remote = cmd.protocol ? new WebSocket(cmd.url, cmd.protocol) : new WebSocket(cmd.url);
     remote.binaryType = "arraybuffer";
-    const back = new WebSocket(proto + location.host + "/link?task=" + encodeURIComponent(cmd.task_id));
-    back.binaryType = "arraybuffer";
-    remote.onmessage = (m) => { if (back.readyState === 1) back.send(m.data); };
-    back.onmessage = (m) => { if (remote.readyState === 1) remote.send(m.data); };
-    remote.onclose = () => back.close();
-    back.onclose = () => remote.close();
+    let back = null;
+    const pendingToBack = [];
+    const pendingToRemote = [];
+    const closeBoth = () => {
+      try { if (back && back.readyState < WebSocket.CLOSING) back.close(); } catch (_) {}
+      try { if (remote.readyState < WebSocket.CLOSING) remote.close(); } catch (_) {}
+    };
+    remote.onmessage = (m) => {
+      if (back && back.readyState === WebSocket.OPEN) {
+        back.send(m.data);
+      } else {
+        pendingToBack.push(m.data);
+      }
+    };
+    remote.onopen = () => {
+      back = new WebSocket(proto + location.host + "/link?task=" + encodeURIComponent(cmd.task_id));
+      back.binaryType = "arraybuffer";
+      back.onopen = () => {
+        while (pendingToBack.length > 0 && back.readyState === WebSocket.OPEN) {
+          back.send(pendingToBack.shift());
+        }
+        while (pendingToRemote.length > 0 && remote.readyState === WebSocket.OPEN) {
+          remote.send(pendingToRemote.shift());
+        }
+      };
+      back.onmessage = (m) => {
+        if (remote.readyState === WebSocket.OPEN) {
+          remote.send(m.data);
+        } else {
+          pendingToRemote.push(m.data);
+        }
+      };
+      back.onclose = closeBoth;
+      back.onerror = closeBoth;
+    };
+    remote.onclose = closeBoth;
+    remote.onerror = closeBoth;
   };
 })();
 "#;
@@ -412,5 +443,22 @@ mod tests {
         stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"pong-from-browser");
         browser_sim.await.unwrap();
+    }
+
+    #[test]
+    fn test_rev_p0_36_bridge_js_waits_for_remote_onopen_and_queues_early_messages() {
+        let onopen_pos = BRIDGE_JS
+            .find("remote.onopen")
+            .expect("BRIDGE_JS must define remote.onopen");
+        let back_ws_pos = BRIDGE_JS
+            .find("new WebSocket(proto + location.host + \"/link?task=\"")
+            .expect("BRIDGE_JS must open back WebSocket");
+        assert!(
+            back_ws_pos > onopen_pos,
+            "back WebSocket must only open inside remote.onopen"
+        );
+        assert!(BRIDGE_JS.contains("pendingToBack"));
+        assert!(BRIDGE_JS.contains("pendingToRemote"));
+        assert!(BRIDGE_JS.contains("WebSocket.OPEN"));
     }
 }

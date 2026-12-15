@@ -220,6 +220,7 @@ struct AcValue {
 pub struct AcAutomatonMatcherGroup {
     nodes: Vec<AcNode>,
     values: Vec<AcValue>,
+    fallback_substrs: Vec<(String, u32)>,
 }
 
 impl Default for AcAutomatonMatcherGroup {
@@ -233,6 +234,7 @@ impl AcAutomatonMatcherGroup {
         Self {
             nodes: vec![AcNode::default()],  // Root node at index 0
             values: vec![AcValue::default()], // Sentinel match entry at index 0
+            fallback_substrs: Vec::new(),
         }
     }
 
@@ -246,7 +248,14 @@ impl AcAutomatonMatcherGroup {
     }
 
     pub fn add_substr(&mut self, pattern: &str, value: u32) {
-        self.add_pattern(0, pattern, MatchType::Substr, value);
+        if pattern
+            .bytes()
+            .all(|b| b == b'.' || b == b'-' || b.is_ascii_alphanumeric())
+        {
+            self.add_pattern(0, pattern, MatchType::Substr, value);
+        } else {
+            self.fallback_substrs.push((pattern.to_ascii_lowercase(), value));
+        }
     }
 
     pub fn add_matcher(&mut self, matcher: &Matcher, value: u32) -> V2Result<()> {
@@ -379,7 +388,7 @@ impl AcAutomatonMatcherGroup {
                 if !vals.substr.is_empty() {
                     substr_matches.push(&vals.substr);
                 }
-                if full_match && bytes[i] == b'.' && !vals.domain.is_empty() {
+                if i > 0 && full_match && bytes[i] == b'.' && !vals.domain.is_empty() {
                     suffix_matches.push(&vals.domain);
                 }
             }
@@ -405,6 +414,14 @@ impl AcAutomatonMatcherGroup {
         for slice in substr_matches.into_iter().rev() {
             out.extend_from_slice(slice);
         }
+        if !self.fallback_substrs.is_empty() {
+            let lower = input.to_ascii_lowercase();
+            for (pat, val) in &self.fallback_substrs {
+                if lower.contains(pat.as_str()) {
+                    out.push(*val);
+                }
+            }
+        }
     }
 
     pub fn match_any(&self, input: &str) -> bool {
@@ -427,7 +444,7 @@ impl AcAutomatonMatcherGroup {
                 if !vals.substr.is_empty() {
                     return true;
                 }
-                if full_match && bytes[i] == b'.' && !vals.domain.is_empty() {
+                if i > 0 && full_match && bytes[i] == b'.' && !vals.domain.is_empty() {
                     return true;
                 }
             }
@@ -436,7 +453,19 @@ impl AcAutomatonMatcherGroup {
         let end_node = &self.nodes[node_idx];
         if full_match && end_node.match_idx != 0 {
             let vals = &self.values[end_node.match_idx as usize];
-            return !vals.full.is_empty() || !vals.domain.is_empty() || !vals.substr.is_empty();
+            if !vals.full.is_empty() || !vals.domain.is_empty() || !vals.substr.is_empty() {
+                return true;
+            }
+        }
+        if !self.fallback_substrs.is_empty() {
+            let lower = input.to_ascii_lowercase();
+            if self
+                .fallback_substrs
+                .iter()
+                .any(|(pat, _)| lower.contains(pat.as_str()))
+            {
+                return true;
+            }
         }
         false
     }
@@ -586,7 +615,7 @@ impl MphMatcherGroup {
         let Some(mut map) = self.pending_build.take() else {
             return;
         };
-        let rule_count = map.len();
+        let rule_count = self.rules.len().saturating_sub(1);
         if rule_count == 0 {
             self.level0.clear();
             self.level1.clear();
@@ -603,6 +632,13 @@ impl MphMatcherGroup {
                 rule_hashes[idx] = info.rolling_hash;
                 info.full_vals.extend(info.domain_vals);
                 self.values[idx] = info.full_vals.into_boxed_slice();
+            } else {
+                // Recompute hash for rules already committed by an earlier `build()` call.
+                let mut rh = 0u32;
+                for &b in key.as_bytes().iter().rev() {
+                    rh = rh.wrapping_mul(PRIME_RK).wrapping_add(u32::from(b));
+                }
+                rule_hashes[idx] = rh;
             }
         }
         drop(map);

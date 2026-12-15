@@ -187,8 +187,9 @@ impl V5ImplementationRegistry {
     }
 
     pub fn transport_original_name(&self, short_or_full: &str) -> Option<&str> {
+        let cleaned = strip_type_url(short_or_full.strip_prefix('#').unwrap_or(short_or_full));
         self.transport_original_names
-            .get(strip_type_url(short_or_full))
+            .get(cleaned)
             .map(String::as_str)
     }
 
@@ -222,6 +223,11 @@ impl V5ImplementationRegistry {
         raw_json: &[u8],
     ) -> V2Result<ProtoAny> {
         let full_name = self.resolve_full_name(category, alias)?.to_owned();
+        if alias.eq_ignore_ascii_case("gdocsviewer") || full_name.contains(".gdocsviewer.") {
+            return Err(V2Error::Unsupported(format!(
+                "gdocsviewer transport/roundtripper (`{full_name}`) is not supported"
+            )));
+        }
         let desc = self.pool.get_message_by_name(&full_name).ok_or_else(|| {
             V2Error::NotFound(format!(
                 "unknown protobuf message `{full_name}` in DescriptorPool"
@@ -973,6 +979,29 @@ impl<'r> V5ConfigCompiler<'r> {
         service_name: &str,
         raw_json: &[u8],
     ) -> V2Result<ProtoAny> {
+        if let Some(exact) = service_name.strip_prefix('#') {
+            let desc = self.registry.pool().get_message_by_name(exact).ok_or_else(|| {
+                V2Error::NotFound(format!("unregistered service proto `{exact}`"))
+            })?;
+            let is_declared_service = self
+                .registry
+                .get_message_opt(&desc)?
+                .is_some_and(|opt| opt.r#type.iter().any(|t| t == "service"));
+            let is_known_canonical_app = matches!(
+                exact,
+                "v2ray.core.app.commander.Config"
+                    | "v2ray.core.app.dispatcher.Config"
+                    | "v2ray.core.app.dns.Config"
+                    | "v2ray.core.app.proxyman.InboundConfig"
+                    | "v2ray.core.app.proxyman.OutboundConfig"
+                    | "v2ray.core.app.router.Config"
+            );
+            if !is_declared_service && !is_known_canonical_app {
+                return Err(V2Error::Unsupported(format!(
+                    "protobuf message `{exact}` is not a registered V2Ray service"
+                )));
+            }
+        }
         self.registry
             .load_by_alias(ctx, "service", service_name, raw_json)
     }
@@ -1009,10 +1038,13 @@ impl<'r> V5ConfigCompiler<'r> {
             security_settings.push(sec_any);
         }
 
+        let transport_proto_full = strip_type_url(&transport_any.type_url);
+        let transport_stripped = transport_name.strip_prefix('#').unwrap_or(transport_name);
         let effective_proto = self
             .registry
-            .transport_original_name(transport_name)
-            .unwrap_or(transport_name)
+            .transport_original_name(transport_proto_full)
+            .or_else(|| self.registry.transport_original_name(transport_stripped))
+            .unwrap_or(transport_stripped)
             .to_owned();
 
         #[allow(deprecated)]
@@ -1206,9 +1238,7 @@ impl<'r> V5ConfigCompiler<'r> {
         for svc_name in service_names {
             let raw_svc = &root.services[svc_name];
             let bytes = json_val_to_bytes(raw_svc)?;
-            let svc_any =
-                self.registry
-                    .load_by_alias(ctx, "service", svc_name, &bytes)?;
+            let svc_any = self.load_service_any(ctx, svc_name, &bytes)?;
             apps.push(svc_any);
         }
 

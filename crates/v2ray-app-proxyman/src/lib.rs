@@ -13,6 +13,8 @@ pub use outbound::{
     DefaultOutboundHandler, DefaultOutboundManager, OutboundDialerCore, MAX_PROXY_CHAIN_DEPTH,
 };
 
+pub use packet_addr::{StatCounterPacketConn, StatCounterStream};
+
 use prost::Name;
 use std::sync::Arc;
 use v2ray_core::{ComponentRegistry, InboundManager, OutboundManager};
@@ -35,6 +37,8 @@ pub const ATTR_TRANSPORT_LAYER_PROXY_TAG_GO: &str = "transportLayerOutgoingTag";
 
 pub const ATTR_MUX_PREFERRED: &str = "__v2ray.mux_preferred";
 pub const ATTR_MUX_PREFERRED_PUBLIC: &str = "mux_preferred";
+
+pub const ATTR_DOMAIN_STRATEGY: &str = "__v2ray.domain_strategy";
 
 pub fn register(reg: &mut ComponentRegistry) {
     reg.register_app(InboundConfig::full_name(), |any, env, handle| {

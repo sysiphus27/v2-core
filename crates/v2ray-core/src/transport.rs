@@ -97,6 +97,13 @@ pub trait SecurityEngine: Send + Sync + 'static {
 pub trait TransportPlugin: Send + Sync + 'static {
     fn protocol_name(&self) -> &'static str;
 
+    /// Returns `true` if this transport plugin handles `StreamConfig.security_type`
+    /// internally (e.g., QUIC, Hysteria2, HTTP/2, gRPC, WebSocket, HTTPUpgrade, Request),
+    /// preventing `internet::{dial_stream, listen_stream}` from wrapping a second TLS layer.
+    fn handles_own_security(&self) -> bool {
+        false
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,

@@ -1,4 +1,3 @@
-use prost::Message;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,11 +22,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 100% Pure-Rust Protobuf compilation via `protox` (no C++ `protoc` binary required!)
-    let fds = protox::compile(&proto_files, [Path::new(&proto_root)])?;
+    // Use `Compiler::encode_file_descriptor_set()` so custom `50000` protoext options
+    // (`message_opt` / `field_opt`) are preserved natively in `FILE_DESCRIPTOR_SET`!
+    let mut compiler = protox::Compiler::new([Path::new(&proto_root)])?;
+    compiler.include_imports(true);
+    compiler.include_source_info(false);
+    compiler.open_files(&proto_files)?;
+
+    let encoded_fds = compiler.encode_file_descriptor_set();
+    let fds = compiler.file_descriptor_set();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let descriptor_path = out_dir.join("v2ray_descriptor_set.bin");
-    fs::write(&descriptor_path, fds.encode_to_vec())?;
+    fs::write(&descriptor_path, &encoded_fds)?;
 
     let mut prost_config = prost_build::Config::new();
     prost_config.enable_type_names();

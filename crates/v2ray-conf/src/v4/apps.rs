@@ -69,6 +69,7 @@ use v2ray_proto::{global_descriptor_pool, pack_any, pack_raw_any};
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4LogConfig {
     #[serde(default)]
     pub access: String,
@@ -121,6 +122,24 @@ impl V4LogConfig {
             access: Some(access),
         }
     }
+
+    pub fn build_checked(&self, restricted: bool) -> V2Result<LogProtoConfig> {
+        if restricted {
+            if !self.access.is_empty() && self.access != "none" {
+                return Err(V2Error::RestrictedMode(format!(
+                    "access log file path `{}` is prohibited in restricted mode",
+                    self.access
+                )));
+            }
+            if !self.error.is_empty() && self.error != "none" {
+                return Err(V2Error::RestrictedMode(format!(
+                    "error log file path `{}` is prohibited in restricted mode",
+                    self.error
+                )));
+            }
+        }
+        Ok(self.build())
+    }
 }
 
 // ============================================================================
@@ -128,6 +147,7 @@ impl V4LogConfig {
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4ApiConfig {
     #[serde(default)]
     pub tag: String,
@@ -180,6 +200,7 @@ impl V4ApiConfig {
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4LevelPolicy {
     pub handshake: Option<u32>,
     #[serde(rename = "connIdle")]
@@ -223,6 +244,7 @@ impl V4LevelPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4SystemPolicy {
     #[serde(rename = "statsInboundUplink", default)]
     pub stats_inbound_uplink: bool,
@@ -237,6 +259,7 @@ pub struct V4SystemPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4PolicyConfig {
     #[serde(default)]
     pub levels: HashMap<String, V4LevelPolicy>,
@@ -270,6 +293,7 @@ impl V4PolicyConfig {
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FakeDnsPoolElemDto {
     #[serde(rename = "ipPool")]
     pub ip_pool: String,
@@ -359,6 +383,7 @@ impl<'de> Deserialize<'de> for V4NameServerDto {
         D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Adv {
             address: String,
             #[serde(rename = "clientIp")]
@@ -495,6 +520,7 @@ impl V4HostAddress {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4DnsConfig {
     #[serde(default)]
     pub servers: Vec<V4NameServerDto>,
@@ -616,15 +642,15 @@ impl V4DnsConfig {
         host_keys.sort();
         for key in host_keys {
             let ha = &self.hosts[key];
-            if key.starts_with("geosite:") || key.starts_with("ext:") {
-                let parsed = parse_domain_rule(fs, geo_loader, key)?;
-                for d in parsed {
-                    let mut m = ha.to_host_mapping_base();
-                    m.r#type = router_to_dns_domain_type(d.r#type);
-                    m.domain = d.value;
-                    static_hosts.push(m);
-                }
-            } else if key.contains(':') {
+            if key.starts_with("geosite:")
+                || key.starts_with("ext:")
+                || key.starts_with("ext-domain:")
+                || key.starts_with("domain:")
+                || key.starts_with("full:")
+                || key.starts_with("keyword:")
+                || key.starts_with("regexp:")
+                || key.starts_with("dotless:")
+            {
                 let parsed = parse_domain_rule(fs, geo_loader, key)?;
                 for d in parsed {
                     let mut m = ha.to_host_mapping_base();
@@ -633,7 +659,8 @@ impl V4DnsConfig {
                     static_hosts.push(m);
                 }
             } else {
-                // Bare host key in `dns.hosts` defaults to `Full` match (`dns.go:442-447`).
+                // Any bare or unknown-prefix host key in `dns.hosts` (even containing `:`)
+                // defaults to `Full` match (`dns.go:442-447`).
                 let mut m = ha.to_host_mapping_base();
                 m.r#type = DomainMatchingType::Full as i32;
                 m.domain = key.clone();
@@ -827,6 +854,7 @@ impl V4BalancingRuleDto {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct V4FieldRuleDto {
     #[serde(default = "default_rule_type_field")]
     r#type: String,
@@ -857,6 +885,7 @@ fn default_rule_type_field() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4DeprecatedRouterSettings {
     #[serde(default)]
     pub rules: Vec<JsonValue>,
@@ -865,6 +894,7 @@ pub struct V4DeprecatedRouterSettings {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4RouterConfig {
     pub settings: Option<V4DeprecatedRouterSettings>,
     #[serde(default)]

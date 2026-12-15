@@ -18,15 +18,16 @@ pub trait FileSystemCapability: Send + Sync + 'static {
 
 pub struct SandboxedFileSystem {
     base_dir: PathBuf,
-    asset_dir: PathBuf,
+    asset_dir: Option<PathBuf>,
 }
 
 impl SandboxedFileSystem {
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
         let base_dir = base_dir.into();
         let asset_dir = std::env::var_os("V2RAY_LOCATION_ASSET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base_dir.clone());
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("v2ray.location.asset").filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
         Self {
             base_dir,
             asset_dir,
@@ -37,6 +38,30 @@ impl SandboxedFileSystem {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self::new(cwd)
     }
+
+    fn candidate_asset_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(6);
+        if let Some(dir) = &self.asset_dir {
+            dirs.push(dir.clone());
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.push(self.base_dir.clone());
+        if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(xdg_data_home).join("v2ray"));
+        }
+        if let Some(xdg_data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+            for dir in std::env::split_paths(&xdg_data_dirs) {
+                dirs.push(dir.join("v2ray"));
+            }
+        }
+        dirs.push(PathBuf::from("/usr/local/share/v2ray"));
+        dirs.push(PathBuf::from("/usr/share/v2ray"));
+        dirs
+    }
 }
 
 impl FileSystemCapability for SandboxedFileSystem {
@@ -45,12 +70,25 @@ impl FileSystemCapability for SandboxedFileSystem {
     }
 
     fn read_asset(&self, name: &str) -> V2Result<Vec<u8>> {
-        let candidate = self.asset_dir.join(name);
-        if candidate.exists() {
-            return Ok(std::fs::read(candidate)?);
+        let name_path = Path::new(name);
+        if name_path.is_absolute() {
+            return Ok(std::fs::read(name_path)?);
         }
-        let fallback = self.base_dir.join(name);
-        Ok(std::fs::read(fallback)?)
+        let mut last_err = None;
+        for dir in self.candidate_asset_dirs() {
+            let candidate = dir.join(name);
+            match std::fs::read(&candidate) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(last_err
+            .map(V2Error::from)
+            .unwrap_or_else(|| V2Error::config(format!("asset not found: {name}"))))
     }
 
     fn read_file(&self, path: &Path) -> V2Result<Vec<u8>> {

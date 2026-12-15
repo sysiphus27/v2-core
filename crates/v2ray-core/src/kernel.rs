@@ -161,6 +161,11 @@ pub struct InstanceHandle {
 
 impl InstanceHandle {
     #[inline]
+    pub fn detached() -> Self {
+        Self { inner: Weak::new() }
+    }
+
+    #[inline]
     pub fn upgrade(&self) -> Option<Arc<InstanceKernel>> {
         self.inner.upgrade()
     }
@@ -485,6 +490,29 @@ impl Instance {
             cancel,
             registry: Arc::clone(&registry),
         });
+        if let Err(err) = Self::init_kernel(&kernel, &config, &registry).await {
+            let ordered = {
+                let mut g = kernel.state.write();
+                g.phase = KernelPhase::Closed;
+                g.features.ordered_features()
+            };
+            kernel.cancel.cancel();
+            kernel.storage_ctrl.provide(None);
+            for feat in ordered.into_iter().rev() {
+                let _ = feat.close().await;
+            }
+            kernel.root_env.close_all().await;
+            return Err(err);
+        }
+
+        Ok(Self { kernel })
+    }
+
+    async fn init_kernel(
+        kernel: &Arc<InstanceKernel>,
+        config: &MasterConfig,
+        registry: &Arc<ComponentRegistry>,
+    ) -> V2Result<()> {
         let handle = kernel.handle();
 
         // Phase 2: Instantiate all configured `app` features (fixpoint worklist drains `RequireDeps`)
@@ -549,7 +577,7 @@ impl Instance {
             }
         }
 
-        Ok(Self { kernel })
+        Ok(())
     }
 
     pub async fn start_from_bytes(
@@ -693,7 +721,9 @@ impl Instance {
 /// Embedded asynchronous UDP socket routing each target destination through `Dispatcher`.
 pub struct EmbeddedUdpSocket {
     dispatcher: Arc<dyn Dispatcher>,
-    flows: AsyncMutex<HashMap<Destination, v2ray_common::PipeWriter>>,
+    flows: Arc<AsyncMutex<HashMap<Destination, (u64, v2ray_common::PipeWriter)>>>,
+    next_flow_id: std::sync::atomic::AtomicU64,
+    cancel: CancellationToken,
     rx_tx: tokio::sync::mpsc::Sender<(Vec<u8>, Destination)>,
     rx: AsyncMutex<tokio::sync::mpsc::Receiver<(Vec<u8>, Destination)>>,
 }
@@ -703,7 +733,9 @@ impl EmbeddedUdpSocket {
         let (rx_tx, rx) = tokio::sync::mpsc::channel(256);
         Self {
             dispatcher,
-            flows: AsyncMutex::new(HashMap::new()),
+            flows: Arc::new(AsyncMutex::new(HashMap::new())),
+            next_flow_id: std::sync::atomic::AtomicU64::new(1),
+            cancel: CancellationToken::new(),
             rx_tx,
             rx: AsyncMutex::new(rx),
         }
@@ -711,45 +743,104 @@ impl EmbeddedUdpSocket {
 
     pub async fn send_to(&self, payload: &[u8], dest: Destination) -> V2Result<usize> {
         let udp_dest = Destination::new(Network::Udp, dest.address, dest.port);
-        let writer = {
-            let mut g = self.flows.lock().await;
-            if let Some(w) = g.get(&udp_dest) {
-                w.clone()
-            } else {
-                let link = self
-                    .dispatcher
-                    .dispatch(SessionContext::new(), udp_dest.clone())
-                    .await?;
-                let reader = link.reader;
-                let writer = link.writer;
-                let tx = self.rx_tx.clone();
-                let default_src = udp_dest.clone();
-                tokio::spawn(async move {
-                    while let Ok(Some(mb)) = reader.read_multi_buffer().await {
-                        for chunk in mb {
-                            let src = chunk.endpoint.clone().unwrap_or_else(|| default_src.clone());
-                            if tx.send((chunk.as_slice().to_vec(), src)).await.is_err() {
-                                return;
+        for attempt in 0..2 {
+            let (flow_id, writer) = {
+                let mut g = self.flows.lock().await;
+                let existing_live = g
+                    .get(&udp_dest)
+                    .filter(|(_, w)| !w.is_closed_or_errored())
+                    .map(|(id, w)| (*id, w.clone()));
+                if let Some(pair) = existing_live {
+                    pair
+                } else {
+                    g.remove(&udp_dest);
+                    let link = self
+                        .dispatcher
+                        .dispatch(SessionContext::new(), udp_dest.clone())
+                        .await?;
+                    let reader = link.reader;
+                    let writer = link.writer;
+                    let flow_id = self
+                        .next_flow_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tx = self.rx_tx.clone();
+                    let default_src = udp_dest.clone();
+                    let flows_ref = Arc::clone(&self.flows);
+                    let cancel = self.cancel.clone();
+                    let writer_for_cleanup = writer.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                res = reader.read_multi_buffer() => {
+                                    match res {
+                                        Ok(Some(mb)) => {
+                                            for chunk in mb {
+                                                let src = chunk
+                                                    .endpoint
+                                                    .clone()
+                                                    .unwrap_or_else(|| default_src.clone());
+                                                if tx.send((chunk.as_slice().to_vec(), src)).await.is_err() {
+                                                    writer_for_cleanup.close();
+                                                    reader.interrupt();
+                                                    let mut map = flows_ref.lock().await;
+                                                    if map.get(&default_src).map(|(id, _)| *id) == Some(flow_id) {
+                                                        map.remove(&default_src);
+                                                    }
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
                             }
                         }
-                    }
-                });
-                g.insert(udp_dest.clone(), writer.clone());
-                writer
-            }
-        };
+                        writer_for_cleanup.close();
+                        reader.interrupt();
+                        let mut map = flows_ref.lock().await;
+                        if map.get(&default_src).map(|(id, _)| *id) == Some(flow_id) {
+                            map.remove(&default_src);
+                        }
+                    });
+                    g.insert(udp_dest.clone(), (flow_id, writer.clone()));
+                    (flow_id, writer)
+                }
+            };
 
-        let mut buf = IoBuffer::from_slice(payload);
-        buf.endpoint = Some(udp_dest);
-        let mut mb = MultiBuffer::new();
-        mb.push(buf);
-        writer.write_multi_buffer(mb).await?;
-        Ok(payload.len())
+            let mut buf = IoBuffer::from_slice(payload);
+            buf.endpoint = Some(udp_dest.clone());
+            let mut mb = MultiBuffer::new();
+            mb.push(buf);
+            match writer.write_multi_buffer(mb).await {
+                Ok(()) => return Ok(payload.len()),
+                Err(V2Error::PipeClosed | V2Error::Canceled) if attempt == 0 => {
+                    let mut g = self.flows.lock().await;
+                    if g.get(&udp_dest).map(|(id, _)| *id) == Some(flow_id) {
+                        g.remove(&udp_dest);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(V2Error::PipeClosed)
     }
 
     pub async fn recv_from(&self) -> V2Result<(Vec<u8>, Destination)> {
         let mut rx = self.rx.lock().await;
         rx.recv().await.ok_or(V2Error::PipeClosed)
+    }
+}
+
+impl Drop for EmbeddedUdpSocket {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Ok(mut g) = self.flows.try_lock() {
+            for (_, (_, w)) in g.drain() {
+                w.close();
+            }
+        }
     }
 }
 

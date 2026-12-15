@@ -74,7 +74,14 @@ pub fn pack_any<M: Message + prost::Name>(msg: &M) -> Any {
 pub fn unpack_any<M: Message + prost::Name + Default>(any: &Any) -> Result<M, ProtoAnyError> {
     let expected = M::full_name();
     let actual = strip_type_url(&any.type_url);
-    if !actual.is_empty() && actual != expected {
+    if actual.is_empty() {
+        if !any.value.is_empty() {
+            return Err(ProtoAnyError::TypeMismatch {
+                expected,
+                actual: String::new(),
+            });
+        }
+    } else if actual != expected {
         return Err(ProtoAnyError::TypeMismatch {
             expected: expected.clone(),
             actual: actual.to_owned(),

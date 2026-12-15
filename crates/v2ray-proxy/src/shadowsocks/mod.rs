@@ -28,9 +28,9 @@ use prost_types::Any;
 use rand::RngCore;
 use sha1::Sha1;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     ActivityTimer, Address, ConnectionMeta, Destination, InboundSessionInfo, IoBuffer, Link,
@@ -308,10 +308,13 @@ impl SsAeadState {
             Err(e) => return Err(V2Error::Io(e)),
         }
         let len_plain = self.open_in_place(&mut len_enc)?;
-        let chunk_len = (u16::from_be_bytes([len_plain[0], len_plain[1]]) & 0x3FFF) as usize;
-        if chunk_len == 0 {
-            return Ok(None);
+        let raw_len = u16::from_be_bytes([len_plain[0], len_plain[1]]);
+        if raw_len == 0 || raw_len > 0x3FFF {
+            return Err(V2Error::protocol(format!(
+                "invalid Shadowsocks AEAD chunk length: {raw_len}"
+            )));
         }
+        let chunk_len = raw_len as usize;
         let mut payload_enc = vec![0u8; chunk_len + 16];
         reader.read_exact(&mut payload_enc).await?;
         let plain = self.open_in_place(&mut payload_enc)?.to_vec();
@@ -371,7 +374,6 @@ impl SsUserEntry {
         if self.reduced_iv_entropy && salt.len() >= 6 {
             remap_iv_head_to_printable(&mut salt[..6]);
         }
-        self.check_salt(&salt)?;
         Ok(salt)
     }
 }
@@ -395,6 +397,7 @@ pub fn encode_ss_udp_packet(
 }
 
 /// Decode a single Shadowsocks UDP datagram against `user`, applying `atyp & 0x0F`.
+/// Matches Go `proxy/shadowsocks/protocol.go`: `iv_check` anti-replay is TCP-only (NOT UDP).
 pub fn decode_ss_udp_packet(
     user: &SsUserEntry,
     raw_packet: &[u8],
@@ -407,7 +410,6 @@ pub fn decode_ss_udp_packet(
     let mut body = raw_packet[slen..].to_vec();
     let mut aead = SsAeadState::new(user.cipher, &user.master_key, salt);
     let plain = aead.open_in_place(&mut body)?;
-    user.check_salt(salt)?;
     let ((addr, port), used) = parse_socks_address_port(plain, true)?;
     Ok((Destination::udp(addr, port), plain[used..].to_vec()))
 }
@@ -548,9 +550,11 @@ impl ShadowsocksInbound {
             trial_len.copy_from_slice(&head_buf[u.cipher.salt_len()..needed]);
             let mut state = SsAeadState::new(u.cipher, &u.master_key, salt);
             if let Ok(len_plain) = state.open_in_place(&mut trial_len) {
-                let first_chunk_len =
-                    (u16::from_be_bytes([len_plain[0], len_plain[1]]) & 0x3FFF) as usize;
-                matched = Some((Arc::clone(u), state, needed, first_chunk_len));
+                let raw_len = u16::from_be_bytes([len_plain[0], len_plain[1]]);
+                if raw_len == 0 || raw_len > 0x3FFF {
+                    continue;
+                }
+                matched = Some((Arc::clone(u), state, needed, raw_len as usize));
                 break;
             }
         }
@@ -570,17 +574,12 @@ impl ShadowsocksInbound {
         let mut stream = PeekableStream::new(leftover, conn);
 
         let mut first_payload_enc = vec![0u8; first_chunk_len + 16];
-        if let Err(e) = tokio::time::timeout(
+        tokio::time::timeout(
             initial_policy.timeouts.handshake,
             stream.read_exact(&mut first_payload_enc),
         )
         .await
-        {
-            let _ = e;
-            return Err(V2Error::Timeout);
-        } else if false {
-            unreachable!()
-        }
+        .map_err(|_| V2Error::Timeout)??;
         drainer.acknowledge_receive(first_payload_enc.len());
 
         let first_plain = match c2s_aead.open_in_place(&mut first_payload_enc) {
@@ -632,11 +631,13 @@ impl ShadowsocksInbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut s_read, mut s_write) = tokio::io::split(stream);
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
 
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
         let uplink = async {
             while let Some(chunk) = c2s_aead.read_stream_chunk(&mut s_read).await? {
                 t1.update();
@@ -647,11 +648,13 @@ impl ShadowsocksInbound {
                 }
             }
             l_writer.close();
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let user_s2c = Arc::clone(&user);
         let downlink = async {
             let mut resp_salt_sent = false;
@@ -663,6 +666,7 @@ impl ShadowsocksInbound {
                 out_buf.clear();
                 if !resp_salt_sent {
                     let resp_salt = user_s2c.generate_salt()?;
+                    user_s2c.check_salt(&resp_salt)?;
                     s2c_aead_opt = Some(SsAeadState::new(
                         user_s2c.cipher,
                         &user_s2c.master_key,
@@ -682,14 +686,21 @@ impl ShadowsocksInbound {
                     s_write.flush().await?;
                 }
             }
-            let _ = s_write.shutdown().await;
+            s_write.flush().await?;
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok::<(), V2Error>(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -698,6 +709,7 @@ impl ShadowsocksInbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -715,41 +727,26 @@ impl ShadowsocksInbound {
         let policy = self.policy_for(snapshot[0].level);
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
-        let (mut c_read, c_write) = tokio::io::split(conn);
-        let shared_write = Arc::new(AsyncMutex::new(c_write));
+        let half_closed = Arc::new(AtomicBool::new(false));
+        let (mut c_read, mut c_write) = tokio::io::split(conn);
 
         // Track which user authenticated on this UDP stream so return packets use their key.
         let active_user = Arc::new(RwLock::new(Arc::clone(&snapshot[0])));
-        let active_for_cb = Arc::clone(&active_user);
-        let sw_cb = Arc::clone(&shared_write);
-        let t_cb = timer.clone();
+        let active_for_down = Arc::clone(&active_user);
 
-        let relay = InboundUdpRelay::new(
-            ctx.clone(),
-            dispatcher,
-            self.packet_encoding,
-            move |src_dest, payload| {
-                t_cb.update();
-                let u = active_for_cb.read().clone();
-                if let Ok(pkt) = encode_ss_udp_packet(&u, &src_dest, &payload) {
-                    let sw = Arc::clone(&sw_cb);
-                    tokio::spawn(async move {
-                        let mut g = sw.lock().await;
-                        let _ = g.write_all(&pkt).await;
-                        let _ = g.flush().await;
-                    });
-                }
-            },
-        );
+        let (relay, mut resp_rx) =
+            InboundUdpRelay::new_bounded(ctx.clone(), dispatcher, self.packet_encoding);
 
-        let loop_fut = async {
+        let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
+        let uplink = async {
             let mut buf = vec![0u8; 65536];
             loop {
                 let n = c_read.read(&mut buf).await?;
                 if n == 0 {
-                    return Ok::<(), V2Error>(());
+                    break;
                 }
-                timer.update();
+                t1.update();
                 for u in &snapshot {
                     if let Ok((dest, plain)) = decode_ss_udp_packet(u, &buf[..n]) {
                         *active_user.write() = Arc::clone(u);
@@ -758,14 +755,41 @@ impl ShadowsocksInbound {
                     }
                 }
             }
+            relay.close_uplinks().await;
+            hc1.store(true, Ordering::Release);
+            t1.set_timeout(policy.timeouts.downlink_only);
+            Ok::<(), V2Error>(())
+        };
+
+        let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
+        let downlink = async {
+            while let Some((src_dest, payload)) = resp_rx.recv().await {
+                t2.update();
+                let u = active_for_down.read().clone();
+                if let Ok(pkt) = encode_ss_udp_packet(&u, &src_dest, &payload) {
+                    c_write.write_all(&pkt).await?;
+                    c_write.flush().await?;
+                }
+            }
+            hc2.store(true, Ordering::Release);
+            t2.set_timeout(policy.timeouts.uplink_only);
+            Ok::<(), V2Error>(())
         };
 
         let res = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
-            r = loop_fut => r,
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
+            r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
+        drop(relay);
         res
     }
 }
@@ -898,15 +922,17 @@ impl OutboundProxy for ShadowsocksOutbound {
         let (conn, _meta) = dialer.dial(ctx, server_dest).await?;
 
         // 1. PacketAddr Full-Cone UDP
-        if let Some(mut pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
+        if let Some(pa) = PacketAddrLinkAdapter::try_from_link(&link, &target) {
             let cancel = CancellationToken::new();
             let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+            let half_closed = Arc::new(AtomicBool::new(false));
             let (mut c_read, mut c_write) = tokio::io::split(conn);
-            let pa_down = PacketAddrLinkAdapter::try_from_link(&link, &target).unwrap();
+            let pa_down = pa.clone();
             let u_up = Arc::clone(&user);
             let u_down = Arc::clone(&user);
 
             let t1 = timer.clone();
+            let hc1 = Arc::clone(&half_closed);
             let uplink = async {
                 while let Some((sa, payload)) = pa.recv_packet().await? {
                     t1.update();
@@ -915,11 +941,13 @@ impl OutboundProxy for ShadowsocksOutbound {
                     c_write.write_all(&pkt).await?;
                     c_write.flush().await?;
                 }
+                hc1.store(true, Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
                 Ok::<(), V2Error>(())
             };
 
             let t2 = timer.clone();
+            let hc2 = Arc::clone(&half_closed);
             let downlink = async {
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -935,19 +963,29 @@ impl OutboundProxy for ShadowsocksOutbound {
                     }
                 }
                 link.writer.close();
+                hc2.store(true, Ordering::Release);
                 t2.set_timeout(policy.timeouts.uplink_only);
                 Ok::<(), V2Error>(())
             };
 
             let outcome = tokio::select! {
                 () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if half_closed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(V2Error::Timeout)
+                    }
+                }
                 r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
             };
             timer.cancel();
             if outcome.is_err() {
                 link.reader.interrupt();
                 link.writer.interrupt();
+            } else {
+                link.writer.close();
+                link.reader.interrupt();
             }
             return outcome;
         }
@@ -956,6 +994,7 @@ impl OutboundProxy for ShadowsocksOutbound {
         if target.network == Network::Udp {
             let cancel = CancellationToken::new();
             let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+            let half_closed = Arc::new(AtomicBool::new(false));
             let (mut c_read, mut c_write) = tokio::io::split(conn);
             let l_reader = link.reader.clone();
             let l_writer = link.writer.clone();
@@ -963,6 +1002,7 @@ impl OutboundProxy for ShadowsocksOutbound {
             let u_down = Arc::clone(&user);
 
             let t1 = timer.clone();
+            let hc1 = Arc::clone(&half_closed);
             let uplink = async {
                 while let Some(mb) = l_reader.read_multi_buffer().await? {
                     t1.update();
@@ -975,11 +1015,13 @@ impl OutboundProxy for ShadowsocksOutbound {
                         }
                     }
                 }
+                hc1.store(true, Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
                 Ok::<(), V2Error>(())
             };
 
             let t2 = timer.clone();
+            let hc2 = Arc::clone(&half_closed);
             let downlink = async {
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -997,13 +1039,20 @@ impl OutboundProxy for ShadowsocksOutbound {
                     }
                 }
                 l_writer.close();
+                hc2.store(true, Ordering::Release);
                 t2.set_timeout(policy.timeouts.uplink_only);
                 Ok::<(), V2Error>(())
             };
 
             let outcome = tokio::select! {
                 () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-                () = cancel.cancelled() => Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if half_closed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(V2Error::Timeout)
+                    }
+                }
                 r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
             };
             timer.cancel();
@@ -1012,6 +1061,7 @@ impl OutboundProxy for ShadowsocksOutbound {
                 link.writer.interrupt();
             } else {
                 link.writer.close();
+                link.reader.interrupt();
             }
             return outcome;
         }
@@ -1027,6 +1077,7 @@ impl OutboundProxy for ShadowsocksOutbound {
 
         let cancel = CancellationToken::new();
         let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+        let half_closed = Arc::new(AtomicBool::new(false));
         let (mut c_read, mut c_write) = tokio::io::split(conn);
         let l_reader = link.reader.clone();
         let l_writer = link.writer.clone();
@@ -1034,8 +1085,10 @@ impl OutboundProxy for ShadowsocksOutbound {
         let u_down = Arc::clone(&user);
 
         let t1 = timer.clone();
+        let hc1 = Arc::clone(&half_closed);
         let uplink = async {
             let req_salt = u_up.generate_salt()?;
+            u_up.check_salt(&req_salt)?;
             let mut c2s = SsAeadState::new(u_up.cipher, &u_up.master_key, &req_salt);
 
             let mut addr_plain = Vec::with_capacity(256);
@@ -1063,18 +1116,22 @@ impl OutboundProxy for ShadowsocksOutbound {
                     c_write.flush().await?;
                 }
             }
-            let _ = c_write.shutdown().await;
+            c_write.flush().await?;
+            hc1.store(true, Ordering::Release);
             t1.set_timeout(policy.timeouts.downlink_only);
             Ok::<(), V2Error>(())
         };
 
         let t2 = timer.clone();
+        let hc2 = Arc::clone(&half_closed);
         let downlink = async {
             let mut drainer = BehaviorSeedLimitedDrainer::for_shadowsocks(&u_down.master_key);
             let mut resp_salt = vec![0u8; u_down.cipher.salt_len()];
             if let Err(e) = c_read.read_exact(&mut resp_salt).await {
                 if e.kind() == io::ErrorKind::UnexpectedEof {
                     l_writer.close();
+                    hc2.store(true, Ordering::Release);
+                    t2.set_timeout(policy.timeouts.uplink_only);
                     return Ok::<(), V2Error>(());
                 }
                 return Err(V2Error::Io(e));
@@ -1093,13 +1150,20 @@ impl OutboundProxy for ShadowsocksOutbound {
                 }
             }
             l_writer.close();
+            hc2.store(true, Ordering::Release);
             t2.set_timeout(policy.timeouts.uplink_only);
             Ok(())
         };
 
         let outcome = tokio::select! {
             () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-            () = cancel.cancelled() => Err(V2Error::Timeout),
+            () = cancel.cancelled() => {
+                if half_closed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(V2Error::Timeout)
+                }
+            }
             r = async { tokio::try_join!(uplink, downlink) } => r.map(|_| ()),
         };
         timer.cancel();
@@ -1108,6 +1172,7 @@ impl OutboundProxy for ShadowsocksOutbound {
             link.writer.interrupt();
         } else {
             link.writer.close();
+            link.reader.interrupt();
         }
         outcome
     }
@@ -1373,6 +1438,45 @@ mod tests {
                 app_l.writer.close();
                 drop(fut);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_iv_check_applies_only_to_tcp_and_rejects_invalid_chunk_lengths() {
+        let user = ProtoUser {
+            level: 0,
+            email: "ivtest@v2fly.org".into(),
+            account: Some(pack_any(&SsProtoAccount {
+                password: "iv-test-password".into(),
+                cipher_type: CipherType::Aes128Gcm as i32,
+                iv_check: true,
+                experiment_reduced_iv_head_entropy: false,
+            })),
+        };
+        let entry = SsUserEntry::from_proto_user(&user).unwrap();
+        let dest = Destination::udp(Address::parse("8.8.8.8"), 53);
+
+        // UDP decode MUST NOT reject repeated salt even when `iv_check = true` (`REV-P0-21`)!
+        let udp_pkt = encode_ss_udp_packet(&entry, &dest, b"dns-payload").unwrap();
+        let (d1, p1) = decode_ss_udp_packet(&entry, &udp_pkt).unwrap();
+        let (d2, p2) = decode_ss_udp_packet(&entry, &udp_pkt).unwrap();
+        assert_eq!(d1, dest);
+        assert_eq!(d2, dest);
+        assert_eq!(p1, b"dns-payload");
+        assert_eq!(p2, b"dns-payload");
+
+        // `read_stream_chunk` MUST reject invalid AEAD lengths `0` and `> 0x3FFF` (`REV-P0-24`)!
+        for bad_len in [0u16, 0x4000u16, 0xFFFFu16] {
+            let salt = vec![0x33u8; entry.cipher.salt_len()];
+            let mut enc = SsAeadState::new(entry.cipher, &entry.master_key, &salt);
+            let mut dec = SsAeadState::new(entry.cipher, &entry.master_key, &salt);
+            let mut bad_wire = Vec::new();
+            enc.seal_append(&bad_len.to_be_bytes(), &mut bad_wire).unwrap();
+            let mut cursor = std::io::Cursor::new(bad_wire);
+            assert!(
+                dec.read_stream_chunk(&mut cursor).await.is_err(),
+                "must reject invalid SS AEAD chunk length 0x{bad_len:04x}"
+            );
         }
     }
 }

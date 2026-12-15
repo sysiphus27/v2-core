@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use v2ray_common::{V2Error, V2Result};
@@ -223,14 +224,20 @@ impl CoalescedError {
 type SharedInflight =
     Shared<BoxFuture<'static, Result<Arc<CachedDnsRecord>, CoalescedError>>>;
 
+type InflightMap = Arc<Mutex<AHashMap<DnsCacheKey, (u64, SharedInflight)>>>;
+
 struct InflightCleanupGuard {
-    map: Arc<Mutex<AHashMap<DnsCacheKey, SharedInflight>>>,
+    map: InflightMap,
     key: DnsCacheKey,
+    flight_id: u64,
 }
 
 impl Drop for InflightCleanupGuard {
     fn drop(&mut self) {
-        self.map.lock().remove(&self.key);
+        let mut g = self.map.lock();
+        if g.get(&self.key).is_some_and(|(id, _)| *id == self.flight_id) {
+            g.remove(&self.key);
+        }
     }
 }
 
@@ -239,7 +246,8 @@ impl Drop for InflightCleanupGuard {
 pub struct CachedTransportResolver {
     transport: Arc<dyn DnsWireTransport>,
     cache: Arc<DashMap<DnsCacheKey, Arc<CachedDnsRecord>>>,
-    inflight: Arc<Mutex<AHashMap<DnsCacheKey, SharedInflight>>>,
+    inflight: InflightMap,
+    next_flight_id: AtomicU64,
 }
 
 impl CachedTransportResolver {
@@ -248,12 +256,23 @@ impl CachedTransportResolver {
             transport,
             cache: Arc::new(DashMap::new()),
             inflight: Arc::new(Mutex::new(AHashMap::new())),
+            next_flight_id: AtomicU64::new(1),
         }
     }
 
     #[inline]
     pub fn name(&self) -> &str {
         self.transport.transport_name()
+    }
+
+    #[inline]
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[inline]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.lock().len()
     }
 
     pub fn evict_expired(&self) -> usize {
@@ -377,11 +396,15 @@ impl CachedTransportResolver {
         }
 
         // Singleflight check-or-insert under short synchronous `parking_lot::Mutex`.
+        // REV-P0-19: Execute upstream lookup inside an independent `tokio::spawn` task with a
+        // Drop cleanup guard so cancelling or timing out any individual caller NEVER cancels
+        // or poisons the shared in-flight lookup or leaks `self.inflight` keys!
         let shared_fut: SharedInflight = {
             let mut map = self.inflight.lock();
-            if let Some(existing) = map.get(&key) {
+            if let Some((_, existing)) = map.get(&key) {
                 existing.clone()
             } else {
+                let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
                 let transport = Arc::clone(&self.transport);
                 let cache = Arc::clone(&self.cache);
                 let inflight_map = Arc::clone(&self.inflight);
@@ -389,37 +412,46 @@ impl CachedTransportResolver {
                 let key_for_guard = key.clone();
                 let tag_owned = inbound_tag.to_owned();
 
+                let join_handle = tokio::spawn(async move {
+                    let _cleanup = InflightCleanupGuard {
+                        map: inflight_map,
+                        key: key_for_guard,
+                        flight_id,
+                    };
+                    match Self::execute_wire_query(
+                        transport,
+                        &fqdn_str,
+                        qtype,
+                        client_ip,
+                        &tag_owned,
+                        timeout_budget,
+                    )
+                    .await
+                    {
+                        Ok(record) => {
+                            let arc = Arc::new(record);
+                            cache.insert(key_for_task, Arc::clone(&arc));
+                            Ok(arc)
+                        }
+                        Err(err) => {
+                            // Propagate upstream error immediately in 0ms to all coalesced callers.
+                            Err(CoalescedError::from_v2(&err))
+                        }
+                    }
+                });
+
                 let fut: BoxFuture<'static, Result<Arc<CachedDnsRecord>, CoalescedError>> =
                     Box::pin(async move {
-                        let _cleanup = InflightCleanupGuard {
-                            map: inflight_map,
-                            key: key_for_guard,
-                        };
-                        match Self::execute_wire_query(
-                            transport,
-                            &fqdn_str,
-                            qtype,
-                            client_ip,
-                            &tag_owned,
-                            timeout_budget,
-                        )
-                        .await
-                        {
-                            Ok(record) => {
-                                let arc = Arc::new(record);
-                                cache.insert(key_for_task, Arc::clone(&arc));
-                                Ok(arc)
-                            }
-                            Err(err) => {
-                                // CRITICAL FIX: Propagate upstream error immediately in 0ms
-                                // to all coalesced callers (eliminates Go `pubsub` 4s silent hang!).
-                                Err(CoalescedError::from_v2(&err))
-                            }
+                        match join_handle.await {
+                            Ok(res) => res,
+                            Err(join_err) => Err(CoalescedError::Other(format!(
+                                "DNS singleflight task failed: {join_err}"
+                            ))),
                         }
                     });
 
                 let shared = fut.shared();
-                map.insert(key, shared.clone());
+                map.insert(key, (flight_id, shared.clone()));
                 shared
             }
         };
@@ -643,5 +675,90 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "error must broadcast immediately without 4s timeout hang"
         );
+    }
+
+    #[tokio::test]
+    async fn singleflight_caller_cancellation_never_poisons_peers_or_leaks_inflight() {
+        let mock = Arc::new(MockSlowTransport {
+            calls: AtomicUsize::new(0),
+            fail_immediately: false,
+        });
+        let resolver = Arc::new(CachedTransportResolver::new(Arc::clone(&mock) as _));
+        let opt_v4 = IpOption {
+            ipv4_enable: true,
+            ipv6_enable: false,
+            fake_enable: false,
+        };
+
+        // 1. Caller 1 initiates the lookup and cancels after 5ms (while upstream takes 30ms).
+        //    Caller 2 joins concurrently and MUST succeed using the SAME single upstream query!
+        let r1 = Arc::clone(&resolver);
+        let r2 = Arc::clone(&resolver);
+        let c1 = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(5),
+                r1.query_ip(
+                    "cancel-peer.example.com",
+                    None,
+                    opt_v4,
+                    "dns-tag",
+                    false,
+                    Duration::from_secs(4),
+                ),
+            )
+            .await;
+        });
+        let c2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            r2.query_ip(
+                "cancel-peer.example.com",
+                None,
+                opt_v4,
+                "dns-tag",
+                false,
+                Duration::from_secs(4),
+            )
+            .await
+        });
+        c1.await.unwrap();
+        let ips = c2.await.unwrap().unwrap();
+        assert_eq!(ips, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(resolver.inflight_len(), 0);
+
+        // 2. Lone caller cancels immediately; background spawned task MUST still complete,
+        //    clean up `inflight`, and populate cache without leaking!
+        let _ = tokio::time::timeout(
+            Duration::from_millis(5),
+            resolver.query_ip(
+                "lone-cancel.example.com",
+                None,
+                opt_v4,
+                "dns-tag",
+                false,
+                Duration::from_secs(4),
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            resolver.inflight_len(),
+            0,
+            "inflight map must be empty after background singleflight finishes"
+        );
+        // Subsequent query hits populated cache (still only 2 total upstream calls across both domains).
+        let cached = resolver
+            .query_ip(
+                "lone-cancel.example.com",
+                None,
+                opt_v4,
+                "dns-tag",
+                false,
+                Duration::from_secs(4),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
     }
 }

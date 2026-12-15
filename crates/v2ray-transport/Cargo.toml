@@ -15,10 +15,8 @@ v2ray-proto.workspace = true
 
 aes.workspace = true
 aes-gcm.workspace = true
-arc-swap.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-blake2.workspace = true
 brotli.workspace = true
 bytes.workspace = true
 chacha20.workspace = true
@@ -50,7 +48,6 @@ quinn.workspace = true
 quinn-proto.workspace = true
 rand.workspace = true
 raptorq.workspace = true
-rustix.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
@@ -69,7 +66,9 @@ tokio-util.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 url.workspace = true
-uuid.workspace = true
 webpki-roots.workspace = true
 x25519-dalek.workspace = true
 x509-cert.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

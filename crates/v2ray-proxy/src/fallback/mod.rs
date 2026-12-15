@@ -73,16 +73,6 @@ impl FallbackRouter {
             if let Some(http_path) = extract_http_request_path(initial_bytes) {
                 if let Some((k, _)) = pfb.get_key_value(http_path) {
                     matched_key = k.as_str();
-                } else {
-                    // Prefix match (longest matching non-empty configured path prefix, e.g. `/ws` matching `/ws/chat` or `/ws?a=1`).
-                    let mut best_len = 0usize;
-                    for k in pfb.keys() {
-                        if !k.is_empty() && http_path.starts_with(k.as_str()) && k.len() > best_len
-                        {
-                            best_len = k.len();
-                            matched_key = k.as_str();
-                        }
-                    }
                 }
             }
         }
@@ -270,16 +260,19 @@ where
 {
     let cancel = CancellationToken::new();
     let timer = ActivityTimer::spawn(policy.timeouts.connection_idle, cancel.clone());
+    let half_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
 
     let t1 = timer.clone();
+    let hc1 = std::sync::Arc::clone(&half_closed);
     let c2s = async {
         let mut buf = vec![0u8; 8192];
         loop {
             let n = tokio::io::AsyncReadExt::read(&mut ar, &mut buf).await?;
             if n == 0 {
                 let _ = bw.shutdown().await;
+                hc1.store(true, std::sync::atomic::Ordering::Release);
                 t1.set_timeout(policy.timeouts.downlink_only);
                 return Ok::<(), std::io::Error>(());
             }
@@ -290,12 +283,14 @@ where
     };
 
     let t2 = timer.clone();
+    let hc2 = std::sync::Arc::clone(&half_closed);
     let s2c = async {
         let mut buf = vec![0u8; 8192];
         loop {
             let n = tokio::io::AsyncReadExt::read(&mut br, &mut buf).await?;
             if n == 0 {
-                let _ = aw.shutdown().await;
+                let _ = aw.flush().await;
+                hc2.store(true, std::sync::atomic::Ordering::Release);
                 t2.set_timeout(policy.timeouts.uplink_only);
                 return Ok::<(), std::io::Error>(());
             }
@@ -307,7 +302,13 @@ where
 
     let res = tokio::select! {
         () = ctx.cancel.cancelled() => Err(V2Error::Canceled),
-        () = cancel.cancelled() => Err(V2Error::Timeout),
+        () = cancel.cancelled() => {
+            if half_closed.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(V2Error::Timeout)
+            }
+        }
         r = async { tokio::try_join!(c2s, s2c) } => r.map(|_| ()).map_err(V2Error::Io),
     };
     timer.cancel();
@@ -351,11 +352,17 @@ mod tests {
             .unwrap();
         assert_eq!(r_h2.dest, "8082");
 
-        // `h2` inherits `""`'s `/ws` path rule!
+        // `h2` inherits `""`'s `/ws` path rule on EXACT path match (`/ws`)!
         let r_h2_ws = router
-            .select(Some("h2"), b"GET /ws/room1 HTTP/1.1\r\nHost: example.com\r\n")
+            .select(Some("h2"), b"GET /ws HTTP/1.1\r\nHost: example.com\r\n")
             .unwrap();
         assert_eq!(r_h2_ws.dest, "8081");
+
+        // Non-exact prefix (`/ws/room1`) must NOT match `/ws`, falling back to `h2` default (`8082`)!
+        let r_h2_prefix = router
+            .select(Some("h2"), b"GET /ws/room1 HTTP/1.1\r\nHost: example.com\r\n")
+            .unwrap();
+        assert_eq!(r_h2_prefix.dest, "8082");
 
         // HTTP/1.1 unknown path falls back to `""`/`""`.
         let r_def = router

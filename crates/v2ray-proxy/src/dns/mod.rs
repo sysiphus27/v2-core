@@ -2,14 +2,14 @@
 //!
 //! Features:
 //! - Parses DNS wire queries via `hickory-proto` on both raw UDP datagrams and 2B-BE-length-prefixed TCP DNS streams
-//! - Synthesizes `A` / `AAAA` DNS wire responses via `DnsClient::lookup_ip` (`fake_enable: true`)
+//! - Synthesizes `A` / `AAAA` DNS wire responses concurrently via `DnsClient::lookup_ip` (`fake_enable: true`)
 //!   whenever `!dns_client.is_own_link(&ctx)` (preventing self-recursion deadlocks)
 //! - Configurable `override_response_ttl` / `response_ttl` (default `600s`)
 //! - Configurable `non_ip_query` policy:
 //!   - `"drop"`: drop non-A/AAAA queries silently
 //!   - `"reject"`: synthesize `RCODE = NotImp` (`4`)
 //!   - `"skip"` / `""` (default passthrough): forward raw DNS query upstream via lazy `dialer.dial`
-//!     with automatic UDP <-> TCP 2B-length-prefix framing translation!
+//!     with automatic UDP <-> TCP 2B-length-prefix framing translation and prompt UDP completion!
 
 use async_trait::async_trait;
 use hickory_proto::op::{Header, Message, MessageType, ResponseCode};
@@ -18,9 +18,11 @@ use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use prost_types::Any;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use v2ray_common::{
     ActivityTimer, Address, Destination, IoBuffer, Link, MultiBuffer, Network, PipeReader,
@@ -35,6 +37,20 @@ use v2ray_proto::v2ray::core::proxy::dns::{Config, SimplifiedConfig};
 use v2ray_proto::{pack_any, unpack_any};
 
 const DEFAULT_DNS_TTL: u32 = 600;
+
+#[inline]
+fn dec_saturating(counter: &AtomicUsize) -> usize {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(prev) => return prev,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonIpQueryAction {
@@ -243,7 +259,6 @@ async fn read_dns_message_from_conn<R: AsyncRead + Unpin>(
 fn synthesize_error_reply(req: &Message, code: ResponseCode) -> V2Result<Vec<u8>> {
     let mut resp = Message::new();
     let mut hdr = Header::response_from_request(req.header());
-    hdr.set_MessageType_or_default();
     hdr.set_message_type(MessageType::Response);
     hdr.set_recursion_available(true);
     hdr.set_response_code(code);
@@ -254,12 +269,6 @@ fn synthesize_error_reply(req: &Message, code: ResponseCode) -> V2Result<Vec<u8>
     resp.to_vec()
         .map_err(|e| V2Error::protocol(format!("DNS response encode error: {e}")))
 }
-
-trait HeaderExt {
-    #[allow(non_snake_case)]
-    fn set_MessageType_or_default(&mut self) {}
-}
-impl HeaderExt for Header {}
 
 async fn synthesize_ip_reply(
     dns_client: &dyn DnsClient,
@@ -361,18 +370,36 @@ impl OutboundProxy for DnsOutbound {
         let mut msg_reader = DnsLinkReader::new(link.reader.clone(), src_is_tcp);
         let link_writer = link.writer.clone();
 
-        // Lazy upstream connection (only dialed if `is_own_link` or a non-IP query requires passthrough!).
+        // Track concurrent A / AAAA lookup tasks (`proxy/dns/dns.go:209` `go h.handleIPQuery(...)`).
+        let mut ip_query_tasks: JoinSet<V2Result<()>> = JoinSet::new();
+
+        // Lazy upstream connection (only dialed if `is_own_link` or a non-IP query requires passthrough).
         let upstream_writer: Arc<AsyncMutex<Option<tokio::io::WriteHalf<BoxedTransportStream>>>> =
             Arc::new(AsyncMutex::new(None));
-        let mut upstream_rx_task = None;
+        let mut upstream_rx_task: Option<tokio::task::JoinHandle<()>> = None;
+        let inflight_passthrough = Arc::new(AtomicUsize::new(0));
+        let passthrough_drained = Arc::new(Notify::new());
+        let udp_reply_delivered = Arc::new(AtomicBool::new(false));
 
         let loop_res = async {
             while let Some(raw_query) = tokio::select! {
                 () = ctx.cancel.cancelled() => return Err(V2Error::Canceled),
-                () = cancel.cancelled() => return Err(V2Error::Timeout),
+                () = cancel.cancelled() => {
+                    if !src_is_tcp && udp_reply_delivered.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    return Err(V2Error::Timeout);
+                }
                 m = msg_reader.next_message() => m,
             }? {
                 timer.update();
+
+                // Reap any completed IP query tasks without blocking.
+                while let Some(res) = ip_query_tasks.try_join_next() {
+                    if let Ok(Err(e)) = res {
+                        return Err(e);
+                    }
+                }
 
                 if !is_own_link {
                     match Message::from_vec(&raw_query) {
@@ -380,16 +407,32 @@ impl OutboundProxy for DnsOutbound {
                             if let Some(q) = parsed.queries().first() {
                                 let qtype = q.query_type();
                                 if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                                    let reply = synthesize_ip_reply(
-                                        dns_client.as_ref(),
-                                        &parsed,
-                                        q.name(),
-                                        qtype,
-                                        ttl,
-                                    )
-                                    .await?;
-                                    write_dns_message_to_link(&link_writer, src_is_tcp, &reply)
+                                    let dns_c = Arc::clone(&dns_client);
+                                    let q_name = q.name().clone();
+                                    let lw = link_writer.clone();
+                                    let t_q = timer.clone();
+                                    let delivered_flag = Arc::clone(&udp_reply_delivered);
+                                    let dl_timeout = policy
+                                        .timeouts
+                                        .downlink_only
+                                        .min(policy.timeouts.connection_idle);
+                                    ip_query_tasks.spawn(async move {
+                                        let reply = synthesize_ip_reply(
+                                            dns_c.as_ref(),
+                                            &parsed,
+                                            &q_name,
+                                            qtype,
+                                            ttl,
+                                        )
                                         .await?;
+                                        t_q.update();
+                                        write_dns_message_to_link(&lw, src_is_tcp, &reply).await?;
+                                        if !src_is_tcp {
+                                            delivered_flag.store(true, Ordering::Release);
+                                            t_q.set_timeout(dl_timeout);
+                                        }
+                                        Ok(())
+                                    });
                                     continue;
                                 }
                             }
@@ -402,6 +445,15 @@ impl OutboundProxy for DnsOutbound {
                                     )?;
                                     write_dns_message_to_link(&link_writer, src_is_tcp, &reply)
                                         .await?;
+                                    if !src_is_tcp {
+                                        udp_reply_delivered.store(true, Ordering::Release);
+                                        timer.set_timeout(
+                                            policy
+                                                .timeouts
+                                                .downlink_only
+                                                .min(policy.timeouts.connection_idle),
+                                        );
+                                    }
                                     continue;
                                 }
                                 NonIpQueryAction::Passthrough => {}
@@ -420,43 +472,104 @@ impl OutboundProxy for DnsOutbound {
                     let (mut c_read, c_write) = tokio::io::split(conn);
                     let lw_bg = link_writer.clone();
                     let t_bg = timer.clone();
+                    let inflight_bg = Arc::clone(&inflight_passthrough);
+                    let notify_bg = Arc::clone(&passthrough_drained);
+                    let delivered_bg = Arc::clone(&udp_reply_delivered);
+                    let dl_timeout = policy
+                        .timeouts
+                        .downlink_only
+                        .min(policy.timeouts.connection_idle);
                     upstream_rx_task = Some(tokio::spawn(async move {
                         while let Ok(Some(resp_msg)) =
                             read_dns_message_from_conn(&mut c_read, upstream_is_tcp).await
                         {
                             t_bg.update();
-                            if write_dns_message_to_link(&lw_bg, src_is_tcp, &resp_msg)
-                                .await
-                                .is_err()
-                            {
+                            let write_ok =
+                                write_dns_message_to_link(&lw_bg, src_is_tcp, &resp_msg)
+                                    .await
+                                    .is_ok();
+                            let prev = dec_saturating(&inflight_bg);
+                            if prev <= 1 {
+                                notify_bg.notify_waiters();
+                                if !src_is_tcp && !upstream_is_tcp {
+                                    delivered_bg.store(true, Ordering::Release);
+                                    t_bg.set_timeout(dl_timeout);
+                                }
+                            }
+                            if !write_ok {
                                 break;
                             }
                         }
+                        inflight_bg.store(0, Ordering::Release);
+                        notify_bg.notify_waiters();
                     }));
                     *uw_guard = Some(c_write);
                 }
+                inflight_passthrough.fetch_add(1, Ordering::AcqRel);
                 if let Some(w) = uw_guard.as_mut() {
-                    write_dns_message_to_conn(w, upstream_is_tcp, &raw_query).await?;
+                    if let Err(e) = write_dns_message_to_conn(w, upstream_is_tcp, &raw_query).await {
+                        dec_saturating(&inflight_passthrough);
+                        return Err(e);
+                    }
                 }
             }
             Ok::<(), V2Error>(())
         }
         .await;
 
-        // If an upstream passthrough task was spawned, give in-flight responses a moment or await EOF when half-closed.
-        {
-            let mut uw_guard = upstream_writer.lock().await;
-            if let Some(mut w) = uw_guard.take() {
-                let _ = w.shutdown().await;
+        // Wait for all concurrently spawned A/AAAA queries to finish writing their replies.
+        let mut final_res = loop_res;
+        if final_res.is_ok() {
+            while let Some(joined) = tokio::select! {
+                () = ctx.cancel.cancelled() => {
+                    final_res = Err(V2Error::Canceled);
+                    None
+                }
+                () = cancel.cancelled() => {
+                    final_res = Err(V2Error::Timeout);
+                    None
+                }
+                j = ip_query_tasks.join_next() => j,
+            } {
+                if let Ok(Err(e)) = joined {
+                    final_res = Err(e);
+                    break;
+                }
             }
         }
-        if let Some(rx_handle) = upstream_rx_task {
-            let _ = tokio::time::timeout(policy.timeouts.downlink_only, rx_handle).await;
+        ip_query_tasks.abort_all();
+
+        // Wait for in-flight upstream passthrough replies without waiting on idle UDP sockets.
+        if let Some(mut rx_handle) = upstream_rx_task {
+            if final_res.is_ok() && inflight_passthrough.load(Ordering::Acquire) > 0 {
+                let wait_drained = async {
+                    loop {
+                        let notified = passthrough_drained.notified();
+                        if inflight_passthrough.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        notified.await;
+                    }
+                };
+                let _ = tokio::time::timeout(policy.timeouts.downlink_only, async {
+                    tokio::select! {
+                        () = wait_drained => {}
+                        _ = &mut rx_handle => {}
+                        () = ctx.cancel.cancelled() => {}
+                    }
+                })
+                .await;
+            }
+            rx_handle.abort();
+        }
+        {
+            let mut uw_guard = upstream_writer.lock().await;
+            let _ = uw_guard.take();
         }
 
         timer.cancel();
         link.writer.close();
-        loop_res
+        final_res
     }
 }
 
@@ -490,10 +603,13 @@ mod tests {
     use hickory_proto::op::Query;
     use hickory_proto::rr::rdata::TXT;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::{Duration, Instant};
     use v2ray_common::{link_pair, ConnectionMeta, OutboundSessionInfo, PipeOptions};
     use v2ray_core::Feature;
 
-    struct MockDnsFeature;
+    struct MockDnsFeature {
+        delay: Duration,
+    }
     impl Feature for MockDnsFeature {
         fn name(&self) -> &'static str {
             "mock-dns-feature"
@@ -503,6 +619,9 @@ mod tests {
     impl DnsClient for MockDnsFeature {
         async fn lookup_ip(&self, domain: &str, opt: IpOption) -> V2Result<Vec<IpAddr>> {
             assert!(opt.fake_enable);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             if domain == "v2fly.org" {
                 let mut out = Vec::new();
                 if opt.ipv4_enable {
@@ -517,9 +636,10 @@ mod tests {
         }
     }
 
-    struct UpstreamTxtDnsDialer;
+    /// Simulates a real UDP socket that replies to TXT queries and NEVER sends EOF!
+    struct NeverClosingUdpTxtDnsDialer;
     #[async_trait]
-    impl Dialer for UpstreamTxtDnsDialer {
+    impl Dialer for NeverClosingUdpTxtDnsDialer {
         async fn dial(
             &self,
             _ctx: &SessionContext,
@@ -528,32 +648,34 @@ mod tests {
             let (c, mut s) = tokio::io::duplex(16384);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
-                if let Ok(n) = s.read(&mut buf).await {
-                    if n > 0 {
-                        let req = Message::from_vec(&buf[..n]).unwrap();
-                        let mut resp = Message::new();
-                        let mut hdr = Header::response_from_request(req.header());
-                        hdr.set_message_type(MessageType::Response);
-                        resp.set_header(hdr);
-                        for q in req.queries() {
-                            resp.add_query(q.clone());
-                            resp.add_answer(Record::from_rdata(
-                                q.name().clone(),
-                                120,
-                                RData::TXT(TXT::new(vec!["passthrough-ok".into()])),
-                            ));
-                        }
-                        let _ = s.write_all(&resp.to_vec().unwrap()).await;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
                     }
+                    let req = Message::from_vec(&buf[..n]).unwrap();
+                    let mut resp = Message::new();
+                    let mut hdr = Header::response_from_request(req.header());
+                    hdr.set_message_type(MessageType::Response);
+                    resp.set_header(hdr);
+                    for q in req.queries() {
+                        resp.add_query(q.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::TXT(TXT::new(vec!["passthrough-ok".into()])),
+                        ));
+                    }
+                    let _ = s.write_all(&resp.to_vec().unwrap()).await;
+                    // Deliberately keep `s` open (like a real connected UDP socket that never sends EOF)!
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
-                let _ = s.shutdown().await;
             });
             Ok((Box::new(c), ConnectionMeta::default()))
         }
     }
 
     #[tokio::test]
-    async fn dns_outbound_udp_and_tcp_a_aaaa_synthesis_and_non_ip_passthrough() {
+    async fn dns_outbound_udp_and_tcp_a_aaaa_concurrent_and_prompt_udp_passthrough() {
         let inst = v2ray_core::Instance::new(
             v2ray_proto::v2ray::core::Config::default(),
             Arc::new(ComponentRegistry::new()),
@@ -561,7 +683,9 @@ mod tests {
         .await
         .unwrap();
         let handle = inst.handle();
-        let dns_feat = Arc::new(MockDnsFeature);
+        let dns_feat = Arc::new(MockDnsFeature {
+            delay: Duration::from_millis(80),
+        });
         handle
             .add_feature::<dyn DnsClient>(Arc::clone(&dns_feat) as _, dns_feat)
             .unwrap();
@@ -578,7 +702,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. UDP A query synthesized locally + TXT query passed through `dialer`!
+        // 1. Concurrent UDP A + AAAA + TXT passthrough over a never-closing UDP socket finishes promptly!
         {
             let (app_l, proxy_l) = link_pair(PipeOptions::default());
             let mut ctx = SessionContext::new();
@@ -595,6 +719,14 @@ mod tests {
                 RecordType::A,
             ));
 
+            let mut q_aaaa = Message::new();
+            q_aaaa.set_id(0x2345);
+            q_aaaa.set_recursion_desired(true);
+            q_aaaa.add_query(Query::query(
+                Name::from_ascii("v2fly.org.").unwrap(),
+                RecordType::AAAA,
+            ));
+
             let mut q_txt = Message::new();
             q_txt.set_id(0x5678);
             q_txt.set_recursion_desired(true);
@@ -605,14 +737,22 @@ mod tests {
 
             let mut mb = MultiBuffer::new();
             mb.push(IoBuffer::from_slice(&q_a.to_vec().unwrap()));
+            mb.push(IoBuffer::from_slice(&q_aaaa.to_vec().unwrap()));
             mb.push(IoBuffer::from_slice(&q_txt.to_vec().unwrap()));
             app_l.writer.write_multi_buffer(mb).await.unwrap();
             app_l.writer.close();
 
+            let start = Instant::now();
             dns_out
-                .process(&mut ctx, proxy_l, &UpstreamTxtDnsDialer)
+                .process(&mut ctx, proxy_l, &NeverClosingUdpTxtDnsDialer)
                 .await
                 .unwrap();
+            let elapsed = start.elapsed();
+            // Concurrent A + AAAA (80ms each) + instant UDP passthrough must finish well under 300ms (no 160ms+ serial stall or 1s/300s hang!).
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "expected concurrent A+AAAA & prompt UDP passthrough, took {elapsed:?}"
+            );
 
             let mut answers = Vec::new();
             while let Some(rmb) = app_l.reader.read_multi_buffer().await.unwrap() {
@@ -620,15 +760,22 @@ mod tests {
                     answers.push(Message::from_vec(b.as_slice()).unwrap());
                 }
             }
-            assert_eq!(answers.len(), 2);
-            assert_eq!(answers[0].id(), 0x1234);
-            assert_eq!(answers[0].answers()[0].ttl(), 42);
+            assert_eq!(answers.len(), 3);
+            let a_ans = answers.iter().find(|m| m.id() == 0x1234).unwrap();
+            assert_eq!(a_ans.answers()[0].ttl(), 42);
             assert_eq!(
-                answers[0].answers()[0].data(),
+                a_ans.answers()[0].data(),
                 Some(&RData::A(A(Ipv4Addr::new(198, 51, 100, 77))))
             );
-            assert_eq!(answers[1].id(), 0x5678);
-            assert_eq!(answers[1].answers().len(), 1);
+            let aaaa_ans = answers.iter().find(|m| m.id() == 0x2345).unwrap();
+            assert_eq!(
+                aaaa_ans.answers()[0].data(),
+                Some(&RData::AAAA(AAAA(Ipv6Addr::new(
+                    0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77
+                ))))
+            );
+            let txt_ans = answers.iter().find(|m| m.id() == 0x5678).unwrap();
+            assert_eq!(txt_ans.answers().len(), 1);
         }
 
         // 2. 2B-BE-length-prefixed TCP DNS AAAA query synthesis!
@@ -655,7 +802,7 @@ mod tests {
             app_l.writer.close();
 
             dns_out
-                .process(&mut ctx, proxy_l, &UpstreamTxtDnsDialer)
+                .process(&mut ctx, proxy_l, &NeverClosingUdpTxtDnsDialer)
                 .await
                 .unwrap();
 

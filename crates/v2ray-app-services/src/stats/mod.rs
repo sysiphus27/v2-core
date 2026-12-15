@@ -107,14 +107,16 @@ impl Feature for AppStatsManager {
 
 impl StatsManager for AppStatsManager {
     fn register_counter(&self, name: &str) -> V2Result<Arc<AtomicStatsCounter>> {
-        if self.counters.contains_key(name) {
-            return Err(V2Error::config(format!(
+        match self.counters.entry(name.to_owned()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => Err(V2Error::config(format!(
                 "stats counter `{name}` already registered"
-            )));
+            ))),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                let counter = Arc::new(AtomicStatsCounter::new(0));
+                slot.insert(Arc::clone(&counter));
+                Ok(counter)
+            }
         }
-        let counter = Arc::new(AtomicStatsCounter::new(0));
-        self.counters.insert(name.to_owned(), Arc::clone(&counter));
-        Ok(counter)
     }
 
     fn unregister_counter(&self, name: &str) -> V2Result<()> {
@@ -135,14 +137,16 @@ impl StatsManager for AppStatsManager {
     }
 
     fn register_channel(&self, name: &str) -> V2Result<Arc<StatsBroadcastChannel>> {
-        if self.channels.contains_key(name) {
-            return Err(V2Error::config(format!(
+        match self.channels.entry(name.to_owned()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => Err(V2Error::config(format!(
                 "stats channel `{name}` already registered"
-            )));
+            ))),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                let ch = Arc::new(StatsBroadcastChannel::new(64));
+                slot.insert(Arc::clone(&ch));
+                Ok(ch)
+            }
         }
-        let ch = Arc::new(StatsBroadcastChannel::new(64));
-        self.channels.insert(name.to_owned(), Arc::clone(&ch));
-        Ok(ch)
     }
 
     fn unregister_channel(&self, name: &str) -> V2Result<()> {

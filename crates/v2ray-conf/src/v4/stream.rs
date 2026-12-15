@@ -51,6 +51,7 @@ use v2ray_proto::{pack_any, strip_type_url};
 
 /// Deprecated top-level `transport` block (`v2ray.go:354-370`).
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4GlobalTransportConfig {
     #[serde(rename = "tcpSettings")]
     pub tcp_config: Option<V4TcpConfig>,
@@ -159,6 +160,11 @@ impl V4StreamConfig {
             let any = pack_any(&utls_pb);
             security_type = strip_type_url(&any.type_url).to_owned();
             security_settings.push(any);
+        } else if !self.security.is_empty() && !self.security.eq_ignore_ascii_case("none") {
+            return Err(V2Error::config(format!(
+                "unknown V4 stream security `{}`",
+                self.security
+            )));
         }
 
         let mut transport_settings = Vec::new();
@@ -199,6 +205,11 @@ impl V4StreamConfig {
             });
         }
         if let Some(ds) = &self.ds_settings {
+            if restricted {
+                return Err(V2Error::RestrictedMode(
+                    "domain socket transport is prohibited in restricted mode".into(),
+                ));
+            }
             transport_settings.push(ProtoTransportConfig {
                 protocol: 0,
                 protocol_name: "domainsocket".to_owned(),
@@ -263,6 +274,7 @@ pub fn normalize_v4_transport_protocol(p: &str) -> V2Result<String> {
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4TlsCertConfig {
     #[serde(rename = "certificateFile", default)]
     pub cert_file: String,
@@ -336,6 +348,7 @@ fn read_file_or_lines(
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4TlsConfig {
     #[serde(rename = "allowInsecure", default)]
     pub allow_insecure: bool,
@@ -350,6 +363,8 @@ pub struct V4TlsConfig {
     pub disable_system_root: bool,
     #[serde(rename = "pinnedPeerCertificateChainSha256")]
     pub pinned_sha256: Option<Vec<String>>,
+    #[serde(rename = "allowInsecureIfPinnedPeerCertificate", default)]
+    pub allow_insecure_if_pinned_peer_certificate: bool,
     #[serde(rename = "verifyClientCertificate", default)]
     pub verify_client_certificate: bool,
     #[serde(rename = "echConfig", default)]
@@ -397,6 +412,8 @@ impl V4TlsConfig {
             enable_session_resumption: self.enable_session_resumption,
             disable_system_root: self.disable_system_root,
             pinned_peer_certificate_chain_sha256: pinned,
+            allow_insecure_if_pinned_peer_certificate: self
+                .allow_insecure_if_pinned_peer_certificate,
             verify_client_certificate: self.verify_client_certificate,
             ech_config: ech_bytes,
             ech_do_hserver: self.ech_doh_server.clone(),
@@ -406,6 +423,7 @@ impl V4TlsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4UtlsConfig {
     #[serde(rename = "tlsConfig", alias = "tls_config")]
     pub tls_config: Option<V4TlsConfig>,
@@ -451,6 +469,7 @@ impl V4UtlsConfig {
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4TcpConfig {
     pub header: Option<JsonValue>,
     #[serde(rename = "acceptProxyProtocol", default)]
@@ -471,6 +490,7 @@ impl V4TcpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4KcpConfig {
     pub mtu: Option<u32>,
     pub tti: Option<u32>,
@@ -507,12 +527,32 @@ impl V4KcpConfig {
             }
             None => None,
         };
-        let read_buffer = self.read_buffer_size.map(|sz| ReadBuffer {
-            size: if sz > 0 { sz * 1024 * 1024 } else { 512 * 1024 },
-        });
-        let write_buffer = self.write_buffer_size.map(|sz| WriteBuffer {
-            size: if sz > 0 { sz * 1024 * 1024 } else { 512 * 1024 },
-        });
+        let read_buffer = match self.read_buffer_size {
+            Some(sz) => {
+                let bytes = if sz > 0 {
+                    sz.checked_mul(1024 * 1024).ok_or_else(|| {
+                        V2Error::config(format!("mKCP readBufferSize overflow: {sz} MiB"))
+                    })?
+                } else {
+                    512 * 1024
+                };
+                Some(ReadBuffer { size: bytes })
+            }
+            None => None,
+        };
+        let write_buffer = match self.write_buffer_size {
+            Some(sz) => {
+                let bytes = if sz > 0 {
+                    sz.checked_mul(1024 * 1024).ok_or_else(|| {
+                        V2Error::config(format!("mKCP writeBufferSize overflow: {sz} MiB"))
+                    })?
+                } else {
+                    512 * 1024
+                };
+                Some(WriteBuffer { size: bytes })
+            }
+            None => None,
+        };
         let header_config = match &self.header {
             Some(raw) => Some(build_packet_header_any(&json_val_to_bytes(raw)?)?),
             None => None,
@@ -535,6 +575,7 @@ impl V4KcpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4WsConfig {
     #[serde(default)]
     pub path: String,
@@ -576,6 +617,7 @@ impl V4WsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4HttpUpgradeConfig {
     #[serde(default)]
     pub path: String,
@@ -622,6 +664,7 @@ impl V4HttpUpgradeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4HttpConfig {
     pub host: Option<CommaStringList>,
     #[serde(default)]
@@ -657,6 +700,7 @@ impl V4HttpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4QuicConfig {
     pub header: Option<JsonValue>,
     #[serde(default)]
@@ -686,6 +730,7 @@ impl V4QuicConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4DomainSocketConfig {
     #[serde(default)]
     pub path: String,
@@ -706,6 +751,7 @@ impl V4DomainSocketConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4GunConfig {
     #[serde(default)]
     pub host: String,
@@ -738,6 +784,7 @@ impl V4GunConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4Hy2Congestion {
     #[serde(default)]
     pub r#type: String,
@@ -748,6 +795,7 @@ pub struct V4Hy2Congestion {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct V4Hy2Config {
     #[serde(default)]
     pub password: String,

@@ -622,6 +622,22 @@ impl AsyncWrite for MkcpStream {
     }
 }
 
+#[inline]
+fn sn_lt(a: u32, b: u32) -> bool {
+    let diff = b.wrapping_sub(a);
+    diff > 0 && diff < 0x7FFF_FFFF
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AckEntry {
+    sn: u32,
+    ts: u32,
+    next_flush_ms: u32,
+}
+
+const MKCP_IDLE_TIMEOUT_MS: u32 = 30_000;
+const MAX_ACKLIST_LEN: usize = 1024;
+
 /// Spawn a standalone V2Ray big-endian mKCP ARQ session over any raw datagram sender callback!
 /// Returns `(MkcpStream, inbound_segments_tx)` so both real UDP (`MkcpTransport`) and HTTP-polled
 /// virtual `PacketConn` (`request` `mekya` stereotype) can drive the exact same ARQ engine.
@@ -639,7 +655,7 @@ pub fn spawn_mkcp_session(
         .max(64);
 
     let (app_tx, mut app_rx) = mpsc::channel::<AppWriteCmd>(512);
-    let ( inbound_app_tx, inbound_app_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (inbound_app_tx, inbound_app_rx) = mpsc::channel::<Vec<u8>>(512);
     let (seg_in_tx, mut seg_in_rx) = mpsc::channel::<Vec<MkcpSegment>>(512);
 
     let session_cancel = parent_cancel.child_token();
@@ -651,8 +667,10 @@ pub fn spawn_mkcp_session(
 
         let mut next_sn: u32 = 0;
         let mut send_una: u32 = 0;
+        let mut send_una_updated = false;
         let mut recv_next: u32 = 0;
         let mut peer_close_sn: Option<u32> = None;
+        let mut peer_terminated = false;
         let mut delivered_eof = false;
 
         let mut srtt_ms: u32 = 0;
@@ -666,8 +684,25 @@ pub fn spawn_mkcp_session(
 
         let mut in_flight: BTreeMap<u32, InFlightEntry> = BTreeMap::new();
         let mut recv_buf: BTreeMap<u32, (Vec<u8>, u8)> = BTreeMap::new();
-        let mut pending_acks: Vec<(u32, u32)> = Vec::new();
+        let mut acklist: Vec<AckEntry> = Vec::with_capacity(128);
+        let mut ack_dirty = false;
         let mut last_ping_ms: u32 = 0;
+        let mut last_incoming_ms: u32 = now_ms();
+
+        let recompute_send_una =
+            |in_flight: &BTreeMap<u32, InFlightEntry>, next_sn: u32, send_una: &mut u32| -> bool {
+                let prev = *send_una;
+                *send_una = in_flight.keys().next().copied().unwrap_or(next_sn);
+                *send_una != prev
+            };
+
+        let clear_acklist = |acklist: &mut Vec<AckEntry>, una: u32, ack_dirty: &mut bool| {
+            let before = acklist.len();
+            acklist.retain(|e| !sn_lt(e.sn, una));
+            if acklist.len() != before {
+                *ack_dirty = true;
+            }
+        };
 
         let flush_packets = |segments: &[MkcpSegment]| {
             if segments.is_empty() {
@@ -713,26 +748,43 @@ pub fn spawn_mkcp_session(
                 maybe_segs = seg_in_rx.recv() => {
                     let Some(segs) = maybe_segs else { break; };
                     let cur_ms = now_ms();
+                    last_incoming_ms = cur_ms;
                     for seg in segs {
                         if seg.conversation() != conv {
                             continue;
                         }
                         match seg {
                             MkcpSegment::Data(d) => {
-                                // Advance send_una from peer's SendingNext / ReceivingNext
-                                while send_una < d.sending_next {
-                                    in_flight.remove(&send_una);
-                                    send_una = send_una.wrapping_add(1);
+                                // REV-P0-31: Peer's `DataSegment.sending_next` is the PEER's oldest
+                                // unacknowledged sequence number (`firstUnacknowledged`), matching Go
+                                // `receiving.go:174`. It prunes our `acklist` and NEVER deletes our
+                                // own `in_flight` sending window!
+                                clear_acklist(&mut acklist, d.sending_next, &mut ack_dirty);
+
+                                let rel = d.number.wrapping_sub(recv_next);
+                                let within_wnd = rel < (tuning.recv_wnd as u32).saturating_mul(2);
+                                if within_wnd || sn_lt(d.number, recv_next) {
+                                    if let Some(existing) = acklist.iter_mut().find(|e| e.sn == d.number) {
+                                        existing.ts = d.timestamp;
+                                        existing.next_flush_ms = 0;
+                                    } else {
+                                        if acklist.len() >= MAX_ACKLIST_LEN {
+                                            acklist.remove(0);
+                                        }
+                                        acklist.push(AckEntry {
+                                            sn: d.number,
+                                            ts: d.timestamp,
+                                            next_flush_ms: 0,
+                                        });
+                                    }
+                                    ack_dirty = true;
                                 }
-                                pending_acks.push((d.number, d.timestamp));
 
                                 if (d.option & SEGMENT_OPTION_CLOSE) != 0 {
                                     peer_close_sn = Some(d.number.wrapping_add(1));
                                 }
 
-                                if d.number >= recv_next
-                                    && d.number < recv_next.saturating_add(tuning.recv_wnd as u32 * 2)
-                                {
+                                if within_wnd {
                                     recv_buf.entry(d.number).or_insert((d.payload, d.option));
                                 }
 
@@ -750,7 +802,7 @@ pub fn spawn_mkcp_session(
                             }
                             MkcpSegment::Ack(ack) => {
                                 let rtt_sample = cur_ms.wrapping_sub(ack.timestamp);
-                                if rtt_sample < 30_000 {
+                                if ack.timestamp != 0 && rtt_sample < 30_000 {
                                     if srtt_ms == 0 {
                                         srtt_ms = rtt_sample;
                                         rttvar_ms = rtt_sample / 2;
@@ -764,27 +816,26 @@ pub fn spawn_mkcp_session(
                                 }
 
                                 let mut max_acked: Option<u32> = None;
-                                while send_una < ack.receiving_next {
-                                    in_flight.remove(&send_una);
-                                    send_una = send_una.wrapping_add(1);
-                                }
+                                in_flight.retain(|&sn, _| !sn_lt(sn, ack.receiving_next));
                                 for &num in &ack.number_list {
                                     if in_flight.remove(&num).is_some() {
-                                        max_acked = Some(max_acked.map_or(num, |m| m.max(num)));
+                                        max_acked = Some(max_acked.map_or(num, |m| {
+                                            if sn_lt(m, num) { num } else { m }
+                                        }));
                                         if tuning.congestion && cwnd < tuning.send_wnd {
                                             cwnd += 1;
                                         }
                                     }
                                 }
-                                while !in_flight.is_empty() && !in_flight.contains_key(&send_una) && send_una < next_sn {
-                                    send_una = send_una.wrapping_add(1);
+                                if recompute_send_una(&in_flight, next_sn, &mut send_una) {
+                                    send_una_updated = true;
                                 }
 
                                 // Fast retransmit on 2 SACK skips (`fastResend = 2`)
                                 if let Some(highest) = max_acked {
                                     let mut fast_retx = Vec::new();
                                     for (&sn, entry) in in_flight.iter_mut() {
-                                        if sn < highest {
+                                        if sn_lt(sn, highest) {
                                             entry.skips += 1;
                                             if entry.skips >= 2 {
                                                 entry.skips = 0;
@@ -792,29 +843,39 @@ pub fn spawn_mkcp_session(
                                                 entry.sent_at_ms = cur_ms;
                                                 entry.deadline_ms = cur_ms.wrapping_add(entry.rto_ms);
                                                 entry.seg.timestamp = cur_ms;
-                                                entry.seg.sending_next = recv_next;
+                                                // REV-P0-31: `sending_next` == our `send_una`!
+                                                entry.seg.sending_next = send_una;
                                                 fast_retx.push(MkcpSegment::Data(entry.seg.clone()));
                                             }
                                         }
                                     }
-                                    flush_packets(&fast_retx);
+                                    if !fast_retx.is_empty() {
+                                        send_una_updated = false;
+                                        flush_packets(&fast_retx);
+                                    }
                                 }
                             }
                             MkcpSegment::Cmd(cmd) => {
-                                while send_una < cmd.receiving_next {
-                                    in_flight.remove(&send_una);
-                                    send_una = send_una.wrapping_add(1);
+                                // Match Go `connection.go:599-600`:
+                                // `sendingWorker.ProcessReceivingNext(cmd.ReceivingNext)`
+                                // `receivingWorker.ProcessSendingNext(cmd.SendingNext)`
+                                in_flight.retain(|&sn, _| !sn_lt(sn, cmd.receiving_next));
+                                if recompute_send_una(&in_flight, next_sn, &mut send_una) {
+                                    send_una_updated = true;
                                 }
-                                if cmd.cmd == MkcpCommand::Terminate
-                                    || (cmd.option & SEGMENT_OPTION_CLOSE) != 0
-                                {
+                                clear_acklist(&mut acklist, cmd.sending_next, &mut ack_dirty);
+
+                                if cmd.cmd == MkcpCommand::Terminate {
+                                    peer_terminated = true;
                                     peer_close_sn = Some(cmd.sending_next);
                                 }
                             }
                         }
                     }
 
-                    if !delivered_eof && peer_close_sn == Some(recv_next) {
+                    let reached_close_sn = peer_close_sn
+                        .is_some_and(|close_sn| !sn_lt(recv_next, close_sn));
+                    if !delivered_eof && (reached_close_sn || (peer_terminated && recv_buf.is_empty())) {
                         delivered_eof = true;
                         let _ = inbound_app_tx.send(Vec::new()).await;
                     }
@@ -823,6 +884,12 @@ pub fn spawn_mkcp_session(
             }
 
             let cur_ms = now_ms();
+
+            // REV-P1-06: 30-second idle session timeout matching Go `connection.go:614`
+            if cur_ms.wrapping_sub(last_incoming_ms) >= MKCP_IDLE_TIMEOUT_MS {
+                break;
+            }
+
             let mut outgoing: Vec<MkcpSegment> = Vec::new();
 
             // 1. Pump queued application chunks into send window immediately!
@@ -843,10 +910,12 @@ pub fn spawn_mkcp_session(
                     option: opt,
                     timestamp: cur_ms,
                     number: sn,
-                    sending_next: recv_next,
+                    // REV-P0-31: `sending_next` MUST be `send_una` (`firstUnacknowledged`), matching Go `sending.go:281`!
+                    sending_next: send_una,
                     payload,
                 };
                 outgoing.push(MkcpSegment::Data(seg.clone()));
+                send_una_updated = false;
                 in_flight.insert(
                     sn,
                     InFlightEntry {
@@ -860,28 +929,63 @@ pub fn spawn_mkcp_session(
                 );
             }
 
-            // 2. Flush batched AckSegments (up to 128 SACK numbers per AckSegment)
-            if !pending_acks.is_empty() {
-                pending_acks.sort_unstable_by_key(|&(sn, _)| sn);
-                pending_acks.dedup_by_key(|(sn, _)| *sn);
-                for chunk in pending_acks.chunks(ACK_NUMBER_LIMIT) {
-                    let mut ack = AckSegment {
+            // 2. Flush AckList (retaining entries until peer advances `sending_next`, throttled by `rto/2`,
+            //    matching Go `receiving.go:90-129`)
+            if ack_dirty || !acklist.is_empty() {
+                let ack_timeout = (rto_ms / 2).max(20);
+                let mut due_indices = Vec::new();
+                let mut candidates = Vec::new();
+                for (i, entry) in acklist.iter().enumerate() {
+                    let is_due = entry.next_flush_ms == 0
+                        || cur_ms.wrapping_sub(entry.next_flush_ms) < 0x7FFF_FFFF;
+                    if is_due {
+                        due_indices.push(i);
+                    } else if candidates.len() < ACK_NUMBER_LIMIT {
+                        candidates.push(entry.sn);
+                    }
+                }
+
+                if !due_indices.is_empty() || ack_dirty {
+                    let mut seg_ack = AckSegment {
                         conv,
-                        option: 0,
-                        receiving_window: recv_next.saturating_add(tuning.recv_wnd as u32),
+                        option: if local_closing { SEGMENT_OPTION_CLOSE } else { 0 },
+                        receiving_window: recv_next.wrapping_add(tuning.recv_wnd as u32),
                         receiving_next: recv_next,
                         timestamp: 0,
-                        number_list: Vec::with_capacity(chunk.len()),
+                        number_list: Vec::with_capacity(due_indices.len().min(ACK_NUMBER_LIMIT)),
                     };
-                    for &(sn, ts) in chunk {
-                        ack.put_timestamp(ts);
-                        if sn >= recv_next {
-                            ack.number_list.push(sn);
+
+                    for idx in due_indices {
+                        let entry = &mut acklist[idx];
+                        seg_ack.number_list.push(entry.sn);
+                        seg_ack.put_timestamp(entry.ts);
+                        entry.next_flush_ms = cur_ms.wrapping_add(ack_timeout);
+
+                        if seg_ack.number_list.len() >= ACK_NUMBER_LIMIT {
+                            outgoing.push(MkcpSegment::Ack(seg_ack));
+                            seg_ack = AckSegment {
+                                conv,
+                                option: if local_closing { SEGMENT_OPTION_CLOSE } else { 0 },
+                                receiving_window: recv_next.wrapping_add(tuning.recv_wnd as u32),
+                                receiving_next: recv_next,
+                                timestamp: 0,
+                                number_list: Vec::new(),
+                            };
+                            ack_dirty = false;
                         }
                     }
-                    outgoing.push(MkcpSegment::Ack(ack));
+
+                    if ack_dirty || !seg_ack.number_list.is_empty() {
+                        for sn in candidates {
+                            if seg_ack.number_list.len() >= ACK_NUMBER_LIMIT {
+                                break;
+                            }
+                            seg_ack.number_list.push(sn);
+                        }
+                        outgoing.push(MkcpSegment::Ack(seg_ack));
+                        ack_dirty = false;
+                    }
                 }
-                pending_acks.clear();
             }
 
             // 3. RTO timeout retransmission (1.5x without congestion, 2.0x with congestion)
@@ -898,7 +1002,9 @@ pub fn spawn_mkcp_session(
                     entry.sent_at_ms = cur_ms;
                     entry.deadline_ms = cur_ms.wrapping_add(entry.rto_ms);
                     entry.seg.timestamp = cur_ms;
-                    entry.seg.sending_next = recv_next;
+                    // REV-P0-31: `sending_next` == `send_una`!
+                    entry.seg.sending_next = send_una;
+                    send_una_updated = false;
                     outgoing.push(MkcpSegment::Data(entry.seg.clone()));
                 }
             }
@@ -906,14 +1012,18 @@ pub fn spawn_mkcp_session(
                 cwnd = (cwnd / 2).max(8);
             }
 
-            // 4. 5-second Ping heartbeat (`CommandPing`)
-            if cur_ms.wrapping_sub(last_ping_ms) >= 5_000 && !local_closing {
+            // 4. Ping heartbeat (every 3s matching Go `connection.go:642`, or immediately when
+            //    `send_una_updated` and no outgoing data carried it so peer can prune its acklist!)
+            if (!local_closing && cur_ms.wrapping_sub(last_ping_ms) >= 3_000)
+                || (send_una_updated && !local_closing)
+            {
                 last_ping_ms = cur_ms;
+                send_una_updated = false;
                 outgoing.push(MkcpSegment::Cmd(CmdOnlySegment {
                     conv,
                     cmd: MkcpCommand::Ping,
                     option: 0,
-                    sending_next: next_sn,
+                    sending_next: send_una,
                     receiving_next: recv_next,
                     peer_rto: rto_ms,
                 }));
@@ -926,7 +1036,7 @@ pub fn spawn_mkcp_session(
                     conv,
                     cmd: MkcpCommand::Terminate,
                     option: SEGMENT_OPTION_CLOSE,
-                    sending_next: next_sn,
+                    sending_next: send_una,
                     receiving_next: recv_next,
                     peer_rto: rto_ms,
                 }));
@@ -963,6 +1073,10 @@ impl TransportPlugin for MkcpTransport {
         "mkcp"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -976,7 +1090,7 @@ impl TransportPlugin for MkcpTransport {
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
 
         let udp_dest = Destination::new(Network::Udp, dest.address.clone(), dest.port);
-        let addrs = sockopt::resolve_destination_addrs(&udp_dest, instance).await?;
+        let addrs = sockopt::resolve_destination_addrs_with_ctx(ctx, &udp_dest, instance).await?;
         let target = *addrs
             .first()
             .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{udp_dest}`")))?;
@@ -1078,12 +1192,18 @@ impl TransportPlugin for MkcpTransport {
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
+            let mut sweep = tokio::time::interval(Duration::from_secs(5));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = loop_cancel.cancelled() => break,
+                    _ = sweep.tick() => {
+                        // REV-P1-06: garbage-collect terminated / 30s idle-expired sessions
+                        sessions.retain(|_, tx| !tx.is_closed());
+                    }
                     res = udp.recv_from(&mut buf) => {
                         let Ok((n, peer_addr)) = res else { continue; };
-                        let Ok(segs) = codec.decode_segments(&buf[..n]) else { continue; };
+                        let Ok(mut segs) = codec.decode_segments(&buf[..n]) else { continue; };
                         if segs.is_empty() {
                             continue;
                         }
@@ -1091,12 +1211,18 @@ impl TransportPlugin for MkcpTransport {
                         let key = (peer_addr, conv);
 
                         if let Some(existing) = sessions.get(&key) {
-                            if existing.try_send(segs).is_ok() {
-                                continue;
+                            match existing.try_send(segs) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    // REV-P1-06: Drop packet under backpressure; NEVER evict active session!
+                                    continue;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(returned_segs)) => {
+                                    drop(existing);
+                                    sessions.remove(&key);
+                                    segs = returned_segs;
+                                }
                             }
-                            drop(existing);
-                            sessions.remove(&key);
-                            continue;
                         }
 
                         // Only establish a new server session if the packet carries Data or Ping (not stray Terminate)
@@ -1299,5 +1425,119 @@ mod tests {
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply, payload);
         listener.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_mkcp_sending_next_is_send_una_and_recovers_under_packet_loss() {
+        // Direct in-memory mKCP ARQ loopback with 20% simulated packet loss AND wire inspection
+        // proving `DataSegment.sending_next` == sender's `send_una` (NEVER deleting receiver's in_flight!)
+        let kcp_cfg = MkcpConfig {
+            tti: Some(v2ray_proto::v2ray::core::transport::internet::kcp::Tti { value: 10 }),
+            ..Default::default()
+        };
+        let codec = Arc::new(MkcpPacketCodec::from_config(&kcp_cfg).unwrap());
+        let cancel = CancellationToken::new();
+
+        let (a_to_b_tx, mut a_to_b_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (b_to_a_tx, mut b_to_a_rx) = mpsc::channel::<Vec<u8>>(512);
+
+        let a_send: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |pkt| {
+            let _ = a_to_b_tx.try_send(pkt);
+        });
+        let b_send: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |pkt| {
+            let _ = b_to_a_tx.try_send(pkt);
+        });
+
+        let (stream_a, seg_in_a) =
+            spawn_mkcp_session(7, &kcp_cfg, Arc::clone(&codec), a_send, cancel.clone());
+        let (stream_b, seg_in_b) =
+            spawn_mkcp_session(7, &kcp_cfg, Arc::clone(&codec), b_send, cancel.clone());
+
+        let codec_ab = Arc::clone(&codec);
+        let codec_ba = Arc::clone(&codec);
+        let observed_first_sending_next = Arc::new(AtomicU32::new(u32::MAX));
+        let obs_clone = Arc::clone(&observed_first_sending_next);
+
+        // Relay A -> B dropping every 5th datagram (20% loss)
+        tokio::spawn(async move {
+            let mut idx = 0u32;
+            while let Some(pkt) = a_to_b_rx.recv().await {
+                idx += 1;
+                if let Ok(segs) = codec_ab.decode_segments(&pkt) {
+                    for s in &segs {
+                        if let MkcpSegment::Data(d) = s {
+                            let _ = obs_clone.compare_exchange(
+                                u32::MAX,
+                                d.sending_next,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                    }
+                    if idx % 5 == 2 {
+                        continue; // simulated loss!
+                    }
+                    if seg_in_b.send(segs).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Relay B -> A dropping every 5th datagram (20% loss)
+        tokio::spawn(async move {
+            let mut idx = 0u32;
+            while let Some(pkt) = b_to_a_rx.recv().await {
+                idx += 1;
+                if idx % 5 == 3 {
+                    continue; // simulated loss!
+                }
+                if let Ok(segs) = codec_ba.decode_segments(&pkt) {
+                    if seg_in_a.send(segs).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Send bidirectional payloads simultaneously while packets are dropped!
+        let payload_ab: Vec<u8> = (0..16384).map(|i| ((i * 5 + 3) % 251) as u8).collect();
+        let payload_ba: Vec<u8> = (0..16384).map(|i| ((i * 11 + 17) % 241) as u8).collect();
+        let ab_copy = payload_ab.clone();
+        let ba_copy = payload_ba.clone();
+
+        let task_b = tokio::spawn(async move {
+            let mut got = vec![0u8; ab_copy.len()];
+            let (mut br, mut bw) = tokio::io::split(stream_b);
+            let w_fut = async {
+                bw.write_all(&ba_copy).await.unwrap();
+                bw.shutdown().await.unwrap();
+            };
+            let r_fut = async {
+                br.read_exact(&mut got).await.unwrap();
+            };
+            tokio::join!(w_fut, r_fut);
+            assert_eq!(got, ab_copy);
+        });
+
+        let (mut ar, mut aw) = tokio::io::split(stream_a);
+        let mut got_ba = vec![0u8; payload_ba.len()];
+        let w_fut = async {
+            aw.write_all(&payload_ab).await.unwrap();
+            aw.shutdown().await.unwrap();
+        };
+        let r_fut = async {
+            ar.read_exact(&mut got_ba).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(w_fut, r_fut);
+            task_b.await.unwrap();
+        })
+        .await
+        .expect("mKCP ARQ must recover bidirectional traffic under 20% packet loss without stalling");
+
+        assert_eq!(got_ba, payload_ba);
+        assert_eq!(observed_first_sending_next.load(Ordering::SeqCst), 0);
+        cancel.cancel();
     }
 }

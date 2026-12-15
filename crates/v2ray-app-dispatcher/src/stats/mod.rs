@@ -31,6 +31,10 @@ impl SizeStatWriter {
     pub fn interrupt(&self) {
         self.writer.interrupt();
     }
+
+    pub async fn closed_or_errored(&self) {
+        self.writer.closed_or_errored().await;
+    }
 }
 
 /// Get an existing stats counter by `name` or register a new one initialized at `0`.
@@ -59,20 +63,29 @@ pub fn metered_pipe(
 
     tokio::spawn(async move {
         loop {
-            match in_rx.read_multi_buffer().await {
-                Ok(Some(mb)) => {
-                    if stat_writer.write_multi_buffer(mb).await.is_err() {
-                        in_rx.interrupt();
-                        return;
+            tokio::select! {
+                biased;
+                () = stat_writer.closed_or_errored() => {
+                    in_rx.interrupt();
+                    return;
+                }
+                res = in_rx.read_multi_buffer() => {
+                    match res {
+                        Ok(Some(mb)) => {
+                            if stat_writer.write_multi_buffer(mb).await.is_err() {
+                                in_rx.interrupt();
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            stat_writer.close();
+                            return;
+                        }
+                        Err(_) => {
+                            stat_writer.interrupt();
+                            return;
+                        }
                     }
-                }
-                Ok(None) => {
-                    stat_writer.close();
-                    return;
-                }
-                Err(_) => {
-                    stat_writer.interrupt();
-                    return;
                 }
             }
         }

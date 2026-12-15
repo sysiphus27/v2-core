@@ -13,7 +13,6 @@ v2ray-common.workspace = true
 v2ray-proto.workspace = true
 
 ahash.workspace = true
-arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 dashmap.workspace = true

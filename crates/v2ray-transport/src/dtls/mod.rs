@@ -306,9 +306,24 @@ impl DtlsDirectionalKeys {
 }
 
 fn build_dtls_handshake_packet(hs_type: u8, random: &[u8; 32], mac_tag: &[u8; 32]) -> Vec<u8> {
-    // 13B DTLS 1.2 epoch-0 record header + 12B DTLS handshake header + 32B random + 32B PSK HMAC = 89B
-    let body_len: u32 = 64;
-    let frag_len: u16 = 12 + 64;
+    build_dtls_handshake_packet_with_identity(hs_type, random, mac_tag, &[])
+}
+
+fn build_dtls_handshake_packet_with_identity(
+    hs_type: u8,
+    random: &[u8; 32],
+    mac_tag: &[u8; 32],
+    identity: &[u8],
+) -> Vec<u8> {
+    // 13B DTLS 1.2 epoch-0 record header + 12B DTLS handshake header + 32B random + 32B PSK HMAC
+    // + optional [2B len | identity] (used by rrpit to bind multi-lane DTLS channels to session_id).
+    let id_extra = if identity.is_empty() {
+        0
+    } else {
+        2 + identity.len()
+    };
+    let body_len: u32 = (64 + id_extra) as u32;
+    let frag_len: u16 = (12 + body_len) as u16;
     let mut pkt = Vec::with_capacity(DTLS_RECORD_HEADER_LEN + frag_len as usize);
     pkt.push(DTLS_CONTENT_HANDSHAKE);
     pkt.extend_from_slice(&DTLS_VERSION_1_2);
@@ -325,10 +340,17 @@ fn build_dtls_handshake_packet(hs_type: u8, random: &[u8; 32], mac_tag: &[u8; 32
 
     pkt.extend_from_slice(random);
     pkt.extend_from_slice(mac_tag);
+    if !identity.is_empty() {
+        pkt.extend_from_slice(&(identity.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(identity);
+    }
     pkt
 }
 
-fn parse_dtls_handshake_packet(pkt: &[u8], expected_hs_type: u8) -> Option<([u8; 32], [u8; 32])> {
+fn parse_dtls_handshake_packet_with_identity(
+    pkt: &[u8],
+    expected_hs_type: u8,
+) -> Option<([u8; 32], [u8; 32], Vec<u8>)> {
     if pkt.len() < DTLS_RECORD_HEADER_LEN + 12 + 64 {
         return None;
     }
@@ -338,15 +360,47 @@ fn parse_dtls_handshake_packet(pkt: &[u8], expected_hs_type: u8) -> Option<([u8;
     if pkt[DTLS_RECORD_HEADER_LEN] != expected_hs_type {
         return None;
     }
-    let body = &pkt[DTLS_RECORD_HEADER_LEN + 12..DTLS_RECORD_HEADER_LEN + 12 + 64];
+    let frag_len = u16::from_be_bytes([pkt[11], pkt[12]]) as usize;
+    if frag_len < 12 + 64 || pkt.len() < DTLS_RECORD_HEADER_LEN + frag_len {
+        return None;
+    }
+    let body_start = DTLS_RECORD_HEADER_LEN + 12;
+    let body = &pkt[body_start..DTLS_RECORD_HEADER_LEN + frag_len];
     let mut random = [0u8; 32];
     let mut tag = [0u8; 32];
     random.copy_from_slice(&body[0..32]);
     tag.copy_from_slice(&body[32..64]);
-    Some((random, tag))
+
+    let identity = if body.len() > 64 {
+        if body.len() < 66 {
+            return None;
+        }
+        let id_len = u16::from_be_bytes([body[64], body[65]]) as usize;
+        if body.len() < 66 + id_len {
+            return None;
+        }
+        body[66..66 + id_len].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some((random, tag, identity))
+}
+
+fn parse_dtls_handshake_packet(pkt: &[u8], expected_hs_type: u8) -> Option<([u8; 32], [u8; 32])> {
+    parse_dtls_handshake_packet_with_identity(pkt, expected_hs_type).map(|(r, t, _)| (r, t))
 }
 
 fn compute_psk_hmac(psk: &[u8], label: &[u8], a: &[u8; 32], b_opt: Option<&[u8; 32]>) -> [u8; 32] {
+    compute_psk_hmac_with_identity(psk, label, a, b_opt, &[])
+}
+
+fn compute_psk_hmac_with_identity(
+    psk: &[u8],
+    label: &[u8],
+    a: &[u8; 32],
+    b_opt: Option<&[u8; 32]>,
+    identity: &[u8],
+) -> [u8; 32] {
     let key = if psk.is_empty() { &[0u8; 1][..] } else { psk };
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC key");
     mac.update(label);
@@ -354,7 +408,452 @@ fn compute_psk_hmac(psk: &[u8], label: &[u8], a: &[u8; 32], b_opt: Option<&[u8; 
     if let Some(b) = b_opt {
         mac.update(b);
     }
+    if !identity.is_empty() {
+        mac.update(identity);
+    }
     mac.finalize().into_bytes().into()
+}
+
+/// Sender half of an established encrypted DTLS 1.2 PSK datagram channel.
+#[derive(Clone)]
+pub struct DtlsPacketSender {
+    tx: mpsc::Sender<Vec<u8>>,
+    cancel: CancellationToken,
+}
+
+impl DtlsPacketSender {
+    #[inline]
+    pub fn try_send(&self, pkt: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        self.tx.try_send(pkt)
+    }
+
+    pub async fn send(&self, pkt: Vec<u8>) -> V2Result<()> {
+        self.tx.send(pkt).await.map_err(|_| V2Error::PipeClosed)
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.cancel.is_cancelled()
+    }
+
+    pub fn close(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Discrete packet-oriented encrypted DTLS 1.2 PSK channel (used by `rrpit` multi-lane `DtlsudpChannel`s).
+pub struct DtlsPacketChannel {
+    sender: DtlsPacketSender,
+    rx: mpsc::Receiver<Vec<u8>>,
+    client_identity: Vec<u8>,
+    local_addr: Option<SocketAddr>,
+    remote_addr: SocketAddr,
+}
+
+impl DtlsPacketChannel {
+    pub fn split(
+        self,
+    ) -> (
+        DtlsPacketSender,
+        mpsc::Receiver<Vec<u8>>,
+        Vec<u8>,
+        Option<SocketAddr>,
+        SocketAddr,
+    ) {
+        (
+            self.sender,
+            self.rx,
+            self.client_identity,
+            self.local_addr,
+            self.remote_addr,
+        )
+    }
+
+    pub fn client_identity(&self) -> &[u8] {
+        &self.client_identity
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+}
+
+/// Dial an encrypted packet-oriented DTLS 1.2 PSK channel carrying an optional authenticated
+/// `client_identity` (e.g. `rrpit` 21-byte `"RRPT" || ver || session_id`).
+pub async fn dial_dtls_packet_channel(
+    ctx: &SessionContext,
+    dest: Destination,
+    cfg: &DtlsConfig,
+    client_identity: Vec<u8>,
+    sock_cfg: Option<&v2ray_proto::v2ray::core::transport::internet::SocketConfig>,
+    env: &TransportEnv,
+    instance: &InstanceHandle,
+) -> V2Result<DtlsPacketChannel> {
+    let suite =
+        DtlsCipherSuite::try_from(cfg.cipher_suite).unwrap_or(DtlsCipherSuite::PskAes128GcmSha256);
+    let replay_wnd = if cfg.replay_protection_window > 0 {
+        cfg.replay_protection_window
+    } else {
+        128
+    };
+
+    let udp_dest = Destination::new(Network::Udp, dest.address.clone(), dest.port);
+    let addrs = sockopt::resolve_destination_addrs_with_ctx(ctx, &udp_dest, instance).await?;
+    let target = *addrs
+        .first()
+        .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{udp_dest}`")))?;
+
+    let local_bind = if target.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let udp = Arc::new(sockopt::bind_udp_with_sockopt(
+        local_bind,
+        false,
+        sock_cfg,
+        ctx.sockopt.mark,
+    )?);
+    udp.connect(target).await?;
+    let local_addr = udp.local_addr().ok();
+
+    let mut client_random = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut client_random);
+    let ch_mac =
+        compute_psk_hmac_with_identity(&cfg.psk, b"dtls-ch", &client_random, None, &client_identity);
+    let ch_pkt = build_dtls_handshake_packet_with_identity(
+        DTLS_HANDSHAKE_CLIENT_HELLO,
+        &client_random,
+        &ch_mac,
+        &client_identity,
+    );
+
+    let mut rbuf = vec![0u8; 4096];
+    let mut server_random_opt = None;
+    for _attempt in 0..5 {
+        udp.send(&ch_pkt).await?;
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(400), udp.recv(&mut rbuf)).await
+        {
+            if let Some((srv_rand, srv_tag)) =
+                parse_dtls_handshake_packet(&rbuf[..n], DTLS_HANDSHAKE_SERVER_HELLO)
+            {
+                let expected = compute_psk_hmac_with_identity(
+                    &cfg.psk,
+                    b"dtls-sh",
+                    &client_random,
+                    Some(&srv_rand),
+                    &client_identity,
+                );
+                if bool::from(subtle::ConstantTimeEq::ct_eq(&srv_tag[..], &expected[..])) {
+                    server_random_opt = Some(srv_rand);
+                    break;
+                }
+            }
+        }
+    }
+    let server_random = server_random_opt
+        .ok_or_else(|| V2Error::crypto("DTLS PSK packet channel handshake failed"))?;
+
+    let (tx_keys, rx_keys) =
+        DtlsDirectionalKeys::derive(&cfg.psk, &client_random, &server_random, suite);
+
+    let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(512);
+    let session_cancel = env.instance_cancel().child_token();
+
+    let udp_tx = Arc::clone(&udp);
+    let tx_cancel = session_cancel.clone();
+    let rx_stop = session_cancel.child_token();
+    let rx_stop_from_tx = rx_stop.clone();
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = tx_cancel.cancelled() => break,
+                maybe_plain = app_tx_rx.recv() => {
+                    let Some(plain) = maybe_plain else { break; };
+                    let pkt = tx_keys.seal_record(DTLS_CONTENT_APPLICATION_DATA, 1, seq, &plain);
+                    seq = seq.wrapping_add(1);
+                    if udp_tx.send(&pkt).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        rx_stop_from_tx.cancel();
+    });
+
+    let udp_rx = Arc::clone(&udp);
+    tokio::spawn(async move {
+        let mut replay = ReplayWindow::new(replay_wnd);
+        let mut buf = vec![0u8; 65536];
+        loop {
+            tokio::select! {
+                _ = rx_stop.cancelled() => break,
+                _ = app_rx_tx.closed() => break,
+                res = udp_rx.recv(&mut buf) => {
+                    let Ok(n) = res else { break; };
+                    if let Some((ctype, plain)) = rx_keys.open_record(&buf[..n], &mut replay) {
+                        if ctype == DTLS_CONTENT_ALERT {
+                            break;
+                        }
+                        if ctype == DTLS_CONTENT_APPLICATION_DATA && !plain.is_empty() {
+                            match app_rx_tx.try_send(plain) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(DtlsPacketChannel {
+        sender: DtlsPacketSender {
+            tx: app_tx,
+            cancel: session_cancel,
+        },
+        rx: app_rx,
+        client_identity,
+        local_addr,
+        remote_addr: target,
+    })
+}
+
+/// Listen for incoming encrypted packet-oriented DTLS 1.2 PSK channels (invoking `on_channel` per
+/// authenticated peer channel, including its verified `client_identity`).
+pub async fn listen_dtls_packet_channels(
+    bind_addr: SocketAddr,
+    cfg: &DtlsConfig,
+    sock_cfg: Option<&v2ray_proto::v2ray::core::transport::internet::SocketConfig>,
+    env: &TransportEnv,
+    on_channel: Arc<dyn Fn(DtlsPacketChannel) + Send + Sync + 'static>,
+) -> V2Result<BoxedTransportListener> {
+    let suite =
+        DtlsCipherSuite::try_from(cfg.cipher_suite).unwrap_or(DtlsCipherSuite::PskAes128GcmSha256);
+    let replay_wnd = if cfg.replay_protection_window > 0 {
+        cfg.replay_protection_window
+    } else {
+        128
+    };
+
+    let udp = Arc::new(sockopt::bind_udp_with_sockopt(bind_addr, true, sock_cfg, 0)?);
+    let local_addr = udp.local_addr().ok();
+    let cancel = env.instance_cancel().child_token();
+    let loop_cancel = cancel.clone();
+    let psk = cfg.psk.clone();
+    let sessions: Arc<DashMap<SocketAddr, Arc<ServerTupleSlot>>> = Arc::new(DashMap::new());
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            tokio::select! {
+                _ = loop_cancel.cancelled() => break,
+                res = udp.recv_from(&mut buf) => {
+                    let Ok((n, peer_addr)) = res else { continue; };
+                    let mut packet = buf[..n].to_vec();
+                    let ch_fp = dtls_client_hello_fingerprint(&packet);
+
+                    let mut replaced_slot: Option<Arc<ServerTupleSlot>> = None;
+                    let mut target_slot: Option<Arc<ServerTupleSlot>> = None;
+
+                    if let Some(existing_ref) = sessions.get(&peer_addr) {
+                        let existing = Arc::clone(existing_ref.value());
+                        drop(existing_ref);
+
+                        let hs_done = existing.handshake_done.load(Ordering::Acquire);
+                        if !hs_done {
+                            if let Some(fp) = ch_fp {
+                                *existing.client_hello_fp.lock() = Some(fp);
+                            }
+                            target_slot = Some(existing);
+                        } else if let Some(fp) = ch_fp {
+                            let prev_fp = *existing.client_hello_fp.lock();
+                            if prev_fp != Some(fp) {
+                                replaced_slot = Some(existing);
+                            } else {
+                                target_slot = Some(existing);
+                            }
+                        } else {
+                            target_slot = Some(existing);
+                        }
+                    }
+
+                    if let Some(stale) = replaced_slot {
+                        sessions.remove(&peer_addr);
+                        stale.abort_cancel.cancel();
+                    }
+
+                    if let Some(slot) = target_slot {
+                        match slot.pkt_tx.try_send(packet) {
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                packet = returned;
+                                sessions.remove(&peer_addr);
+                            }
+                        }
+                    }
+
+                    if ch_fp.is_none() {
+                        continue;
+                    }
+                    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
+                    let _ = pkt_tx.try_send(packet);
+                    let slot_cancel = loop_cancel.child_token();
+                    let slot_id = NEXT_DTLS_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+                    let slot = Arc::new(ServerTupleSlot {
+                        session_id: slot_id,
+                        handshake_done: AtomicBool::new(false),
+                        client_hello_fp: Mutex::new(ch_fp),
+                        pkt_tx,
+                        abort_cancel: slot_cancel.clone(),
+                    });
+                    sessions.insert(peer_addr, Arc::clone(&slot));
+
+                    let psk_c = psk.clone();
+                    let tx_udp = Arc::clone(&udp);
+                    let cb = Arc::clone(&on_channel);
+                    let sessions_map = Arc::clone(&sessions);
+
+                    tokio::spawn(async move {
+                        let Some(first_pkt) = pkt_rx.recv().await else { return; };
+                        let Some((client_random, ch_tag, client_identity)) =
+                            parse_dtls_handshake_packet_with_identity(
+                                &first_pkt,
+                                DTLS_HANDSHAKE_CLIENT_HELLO,
+                            )
+                        else {
+                            sessions_map.remove_if(&peer_addr, |_, v| v.session_id == slot_id);
+                            return;
+                        };
+                        let expected_ch = compute_psk_hmac_with_identity(
+                            &psk_c,
+                            b"dtls-ch",
+                            &client_random,
+                            None,
+                            &client_identity,
+                        );
+                        if !bool::from(subtle::ConstantTimeEq::ct_eq(&ch_tag[..], &expected_ch[..]))
+                        {
+                            sessions_map.remove_if(&peer_addr, |_, v| v.session_id == slot_id);
+                            return;
+                        }
+
+                        let mut server_random = [0u8; 32];
+                        rand::thread_rng().fill_bytes(&mut server_random);
+                        let sh_tag = compute_psk_hmac_with_identity(
+                            &psk_c,
+                            b"dtls-sh",
+                            &client_random,
+                            Some(&server_random),
+                            &client_identity,
+                        );
+                        let sh_pkt = build_dtls_handshake_packet(
+                            DTLS_HANDSHAKE_SERVER_HELLO,
+                            &server_random,
+                            &sh_tag,
+                        );
+                        if tx_udp.send_to(&sh_pkt, peer_addr).await.is_err() {
+                            sessions_map.remove_if(&peer_addr, |_, v| v.session_id == slot_id);
+                            return;
+                        }
+
+                        let (rx_keys, tx_keys) =
+                            DtlsDirectionalKeys::derive(&psk_c, &client_random, &server_random, suite);
+
+                        slot.handshake_done.store(true, Ordering::Release);
+
+                        let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(512);
+                        let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(512);
+
+                        let udp_writer = Arc::clone(&tx_udp);
+                        let writer_cancel = slot_cancel.clone();
+                        tokio::spawn(async move {
+                            let mut seq: u64 = 0;
+                            loop {
+                                tokio::select! {
+                                    _ = writer_cancel.cancelled() => break,
+                                    maybe_plain = app_tx_rx.recv() => {
+                                        let Some(plain) = maybe_plain else { break; };
+                                        let wire = tx_keys.seal_record(
+                                            DTLS_CONTENT_APPLICATION_DATA,
+                                            1,
+                                            seq,
+                                            &plain,
+                                        );
+                                        seq = seq.wrapping_add(1);
+                                        if udp_writer.send_to(&wire, peer_addr).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        let reader_cancel = slot_cancel.clone();
+                        tokio::spawn(async move {
+                            let mut replay = ReplayWindow::new(replay_wnd);
+                            loop {
+                                tokio::select! {
+                                    _ = reader_cancel.cancelled() => break,
+                                    _ = app_rx_tx.closed() => break,
+                                    maybe_pkt = pkt_rx.recv() => {
+                                        let Some(raw) = maybe_pkt else { break; };
+                                        if dtls_client_hello_fingerprint(&raw) == ch_fp {
+                                            let _ = tx_udp.send_to(&sh_pkt, peer_addr).await;
+                                            continue;
+                                        }
+                                        if let Some((ctype, plain)) =
+                                            rx_keys.open_record(&raw, &mut replay)
+                                        {
+                                            if ctype == DTLS_CONTENT_ALERT {
+                                                break;
+                                            }
+                                            if ctype == DTLS_CONTENT_APPLICATION_DATA
+                                                && !plain.is_empty()
+                                            {
+                                                match app_rx_tx.try_send(plain) {
+                                                    Ok(()) => {}
+                                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            sessions_map.remove_if(&peer_addr, |_, v| v.session_id == slot_id);
+                        });
+
+                        cb(DtlsPacketChannel {
+                            sender: DtlsPacketSender {
+                                tx: app_tx,
+                                cancel: slot_cancel,
+                            },
+                            rx: app_rx,
+                            client_identity,
+                            local_addr,
+                            remote_addr: peer_addr,
+                        });
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(Box::new(internet::SimpleCancelListener {
+        local_addr,
+        cancel,
+    }))
 }
 
 /// Bidirectional stream adapter over an established DTLS 1.2 PSK datagram session.
@@ -472,6 +971,10 @@ impl TransportPlugin for DtlsTransport {
         "dtls"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -492,7 +995,7 @@ impl TransportPlugin for DtlsTransport {
 
         let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
         let udp_dest = Destination::new(Network::Udp, dest.address.clone(), dest.port);
-        let addrs = sockopt::resolve_destination_addrs(&udp_dest, instance).await?;
+        let addrs = sockopt::resolve_destination_addrs_with_ctx(ctx, &udp_dest, instance).await?;
         let target = *addrs
             .first()
             .ok_or_else(|| V2Error::NotFound(format!("unable to resolve `{udp_dest}`")))?;
@@ -700,8 +1203,9 @@ impl TransportPlugin for DtlsTransport {
                         if let Some(slot) = target_slot {
                             match slot.pkt_tx.try_send(packet) {
                                 Ok(()) => continue,
-                                Err(err) => {
-                                    packet = err.into_inner();
+                                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                    packet = returned;
                                     sessions.remove(&peer_addr);
                                 }
                             }

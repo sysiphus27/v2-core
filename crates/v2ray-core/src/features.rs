@@ -73,7 +73,12 @@ impl RoutingContext {
         }
         let mut target_ips = Vec::new();
         let mut target_domain = None;
-        match &dest.address {
+        let effective_target = ctx
+            .outbound
+            .as_ref()
+            .and_then(|o| o.route_target.as_ref())
+            .unwrap_or(dest);
+        match &effective_target.address {
             Address::Ip(ip) => target_ips.push(*ip),
             Address::Domain(d) => target_domain = Some(Arc::clone(d)),
         }
@@ -84,12 +89,12 @@ impl RoutingContext {
         }
         Self {
             inbound_tag: ctx.inbound.as_ref().map(|i| Arc::clone(&i.tag)),
-            source_ips: source_ips,
+            source_ips,
             source_port,
             target_domain,
             target_ips,
-            target_port: dest.port,
-            network: Some(dest.network),
+            target_port: effective_target.port,
+            network: Some(effective_target.network),
             protocol: ctx.content.protocol.clone(),
             user: ctx.inbound.as_ref().and_then(|i| i.user_email.clone()),
             attributes: ctx.content.attributes.clone(),
@@ -109,6 +114,20 @@ pub struct PickedRoute {
 #[async_trait]
 pub trait Router: Feature {
     async fn pick_route(&self, ctx: &mut RoutingContext) -> V2Result<PickedRoute>;
+
+    /// Query the current principle target(s) for a configured balancer tag (`GetBalancerInfo`).
+    async fn get_balancer_info(&self, _tag: &str) -> V2Result<Vec<String>> {
+        Err(V2Error::Unsupported(
+            "router does not support balancer introspection".into(),
+        ))
+    }
+
+    /// Pin/override (or clear when `target` is empty) a balancer's principle target (`OverrideBalancerTarget`).
+    async fn override_balancer_target(&self, _tag: &str, _target: &str) -> V2Result<()> {
+        Err(V2Error::Unsupported(
+            "router does not support balancer override".into(),
+        ))
+    }
 }
 
 impl FeatureSlotTag for dyn Router {
@@ -139,6 +158,11 @@ pub struct BurstPingStats {
 #[async_trait]
 pub trait Observatory: Feature {
     async fn get_observation(&self) -> V2Result<Vec<OutboundHealthStatus>>;
+
+    /// Query observations for a specific named observer tag (used by `MultiObservatory`).
+    async fn get_observation_for_tag(&self, _tag: &str) -> V2Result<Vec<OutboundHealthStatus>> {
+        self.get_observation().await
+    }
 }
 
 impl FeatureSlotTag for dyn Observatory {

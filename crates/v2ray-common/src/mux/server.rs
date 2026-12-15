@@ -30,17 +30,29 @@ where
     }
 }
 
-async fn send_end_frame(trunk_writer: &PipeWriter, session_id: u16, has_error: bool) {
+async fn write_trunk_frames(
+    trunk_writer: &tokio::sync::Mutex<PipeWriter>,
+    frames: MultiBuffer,
+) -> V2Result<()> {
+    let w = trunk_writer.lock().await;
+    w.write_multi_buffer(frames).await
+}
+
+async fn send_end_frame(
+    trunk_writer: &tokio::sync::Mutex<PipeWriter>,
+    session_id: u16,
+    has_error: bool,
+) {
     if let Ok(buf) = FrameMetadata::end(session_id, has_error).encode_to_iobuf() {
         let mut mb = MultiBuffer::new();
         mb.push(buf);
-        let _ = trunk_writer.write_multi_buffer(mb).await;
+        let _ = write_trunk_frames(trunk_writer, mb).await;
     }
 }
 
 fn spawn_downlink_pump(
     sub: MuxSubSession,
-    trunk_writer: PipeWriter,
+    trunk_writer: Arc<tokio::sync::Mutex<PipeWriter>>,
     sessions: Arc<SessionManager>,
 ) {
     tokio::spawn(async move {
@@ -57,7 +69,7 @@ fn spawn_downlink_pump(
                         mb,
                     ) {
                         Ok(frames) => {
-                            if trunk_writer.write_multi_buffer(frames).await.is_err() {
+                            if write_trunk_frames(&trunk_writer, frames).await.is_err() {
                                 sub.input.interrupt();
                                 break;
                             }
@@ -101,7 +113,8 @@ impl MuxServerWorker {
 
         tokio::spawn(async move {
             let trunk_reader_raw = trunk_link.reader.clone();
-            let trunk_writer = trunk_link.writer.clone();
+            let trunk_writer_raw = trunk_link.writer.clone();
+            let trunk_writer_lock = Arc::new(tokio::sync::Mutex::new(trunk_writer_raw.clone()));
             let mut stream = LinkAsyncStream::new(trunk_link);
 
             let res = Self::run_loop(
@@ -109,15 +122,16 @@ impl MuxServerWorker {
                 &dispatcher,
                 &sessions,
                 &mut stream,
-                &trunk_writer,
+                &trunk_writer_lock,
             )
             .await;
 
-            if res.is_err() {
+            if let Err(e) = &res {
+                tracing::debug!(error = %e, "mux server worker ended with error");
                 trunk_reader_raw.interrupt();
             }
             sessions.close_all();
-            trunk_writer.close();
+            trunk_writer_raw.close();
         });
 
         worker
@@ -138,7 +152,7 @@ impl MuxServerWorker {
         dispatcher: &Arc<dyn MuxDispatcher>,
         sessions: &Arc<SessionManager>,
         reader: &mut LinkAsyncStream,
-        trunk_writer: &PipeWriter,
+        trunk_writer: &Arc<tokio::sync::Mutex<PipeWriter>>,
     ) -> V2Result<()> {
         loop {
             if base_ctx.cancel.is_cancelled() {
@@ -186,7 +200,7 @@ impl MuxServerWorker {
                             sessions.insert(sub.clone());
                             spawn_downlink_pump(
                                 sub.clone(),
-                                trunk_writer.clone(),
+                                Arc::clone(trunk_writer),
                                 Arc::clone(sessions),
                             );
 

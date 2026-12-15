@@ -34,12 +34,16 @@ pub enum ObservatorySource {
 }
 
 impl ObservatorySource {
-    async fn fetch_statuses(&self) -> Option<Vec<OutboundHealthStatus>> {
+    async fn fetch_statuses(&self, observer_tag: &str) -> Option<Vec<OutboundHealthStatus>> {
         let obs = match self {
             Self::Kernel(h) => h.get_feature::<dyn Observatory>()?,
             Self::Direct(opt) => opt.clone()?,
         };
-        obs.get_observation().await.ok()
+        if observer_tag.is_empty() {
+            obs.get_observation().await.ok()
+        } else {
+            obs.get_observation_for_tag(observer_tag).await.ok()
+        }
     }
 }
 
@@ -49,13 +53,19 @@ impl ObservatorySource {
 
 pub struct RandomStrategy {
     alive_only: bool,
+    observer_tag: String,
     observatory: ObservatorySource,
 }
 
 impl RandomStrategy {
     pub fn new(cfg: Option<StrategyRandomConfig>, observatory: ObservatorySource) -> Self {
+        let (alive_only, observer_tag) = match cfg {
+            Some(c) => (c.alive_only, c.observer_tag),
+            None => (false, String::new()),
+        };
         Self {
-            alive_only: cfg.is_some_and(|c| c.alive_only),
+            alive_only,
+            observer_tag,
             observatory,
         }
     }
@@ -76,7 +86,7 @@ impl BalancingStrategy for RandomStrategy {
         if !self.alive_only || candidates.is_empty() {
             return candidates.to_vec();
         }
-        let Some(statuses) = self.observatory.fetch_statuses().await else {
+        let Some(statuses) = self.observatory.fetch_statuses(&self.observer_tag).await else {
             return candidates.to_vec();
         };
         let status_map: HashMap<&str, bool> = statuses
@@ -101,6 +111,7 @@ impl BalancingStrategy for RandomStrategy {
 
 pub struct LeastPingStrategy {
     sticky_choice: bool,
+    observer_tag: String,
     observatory: ObservatorySource,
     last_choice: Mutex<Option<Arc<str>>>,
 }
@@ -109,6 +120,7 @@ impl LeastPingStrategy {
     pub fn new(cfg: StrategyLeastPingConfig, observatory: ObservatorySource) -> Self {
         Self {
             sticky_choice: cfg.sticky_choice,
+            observer_tag: cfg.observer_tag,
             observatory,
             last_choice: Mutex::new(None),
         }
@@ -121,7 +133,7 @@ impl BalancingStrategy for LeastPingStrategy {
         if candidates.is_empty() {
             return None;
         }
-        let statuses = self.observatory.fetch_statuses().await?;
+        let statuses = self.observatory.fetch_statuses(&self.observer_tag).await?;
         let mut best_delay: i64 = 99_999_999;
         let mut chosen: Option<Arc<str>> = None;
 
@@ -176,19 +188,12 @@ impl WeightManager {
         let mut rules = Vec::with_capacity(weights.len());
         for w in weights {
             let pattern = if w.regexp {
-                let re = Regex::new(&w.r#match).unwrap_or_else(|_| {
-                    // Go `weight.go:83-87` logs invalid regex and treats as non-matching rather than crashing;
-                    // however returning config error on invalid regex is also clean. Wait: let's compile cleanly
-                    // and return `V2Error::config` if invalid!
-                    Regex::new("$^").unwrap()
-                });
                 let validated = Regex::new(&w.r#match).map_err(|e| {
                     V2Error::config(format!(
                         "invalid LeastLoad weight regex `{}`: {e}",
                         w.r#match
                     ))
                 })?;
-                let _ = re;
                 CompiledWeightPattern::Regex(validated)
             } else {
                 CompiledWeightPattern::Substr(w.r#match.clone())
@@ -265,6 +270,7 @@ pub struct LeastLoadStrategy {
     baselines_ns: Vec<i64>,
     expected: i32,
     max_rtt_ns: i64,
+    observer_tag: String,
     weights: WeightManager,
     observatory: ObservatorySource,
 }
@@ -276,6 +282,7 @@ impl LeastLoadStrategy {
             baselines_ns: cfg.baselines,
             expected: cfg.expected,
             max_rtt_ns: cfg.max_rtt,
+            observer_tag: cfg.observer_tag,
             weights,
             observatory,
         })
@@ -408,7 +415,7 @@ impl BalancingStrategy for LeastLoadStrategy {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let Some(statuses) = self.observatory.fetch_statuses().await else {
+        let Some(statuses) = self.observatory.fetch_statuses(&self.observer_tag).await else {
             return Vec::new();
         };
         self.rank_qualified_nodes(candidates, &statuses)

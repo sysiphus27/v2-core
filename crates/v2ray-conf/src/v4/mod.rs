@@ -301,7 +301,7 @@ impl V4Config {
         let v5_compiler = V5ConfigCompiler::with_global_registry()?;
 
         let log_any = match &self.log {
-            Some(l) => pack_any(&l.build()),
+            Some(l) => pack_any(&l.build_checked(restricted)?),
             None => pack_any(&default_log_proto_config()),
         };
 
@@ -418,13 +418,53 @@ impl V4Config {
     }
 }
 
+/// Reject JSON ASTs that clearly use V5 root/streamSettings schema keys so `"auto"` detection
+/// never miscompiles a V5 config as V4.
+fn reject_v5_schema_keys(val: &Value) -> V2Result<()> {
+    let Some(obj) = val.as_object() else {
+        return Ok(());
+    };
+    if obj.contains_key("router") || obj.contains_key("extension") {
+        return Err(V2Error::config(
+            "V5 root schema key (`router` / `extension`) is not valid in V4 config",
+        ));
+    }
+    for array_key in ["inbounds", "outbounds"] {
+        if let Some(items) = obj.get(array_key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(ss) = item.get("streamSettings").and_then(Value::as_object) {
+                    for v5_key in [
+                        "transport",
+                        "transportSettings",
+                        "securitySettings",
+                        "socketSettings",
+                    ] {
+                        if ss.contains_key(v5_key) {
+                            return Err(V2Error::config(format!(
+                                "V5 streamSettings key `{v5_key}` is not valid in V4 config"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compile a normalized/merged `serde_json::Value` AST into `v2ray.core.Config`.
 pub fn compile_v4_value(
     val: Value,
     fs: Option<&dyn FileSystemCapability>,
     restricted: bool,
 ) -> V2Result<MasterConfig> {
+    if restricted {
+        return Err(V2Error::RestrictedMode(
+            "V4 config loading is prohibited in restricted mode; use V5 JSON config".into(),
+        ));
+    }
     let cleaned = merge_values(std::iter::once(val))?;
+    reject_v5_schema_keys(&cleaned)?;
     let dto: V4Config = serde_json::from_value(cleaned)
         .map_err(|e| V2Error::config(format!("V4 config deserialization error: {e}")))?;
     let geo = default_geo_loader_from_env();

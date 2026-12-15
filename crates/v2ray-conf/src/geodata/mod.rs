@@ -1,9 +1,7 @@
 use dashmap::DashMap;
 use prost::Message;
-use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
 use thiserror::Error;
 use v2ray_common::{V2Error, V2Result};
 use v2ray_core::FileSystemCapability;
@@ -151,39 +149,12 @@ pub fn builtin_private_cidrs() -> Vec<Cidr> {
 }
 
 fn read_asset_bytes(fs: Option<&dyn FileSystemCapability>, filename: &str) -> V2Result<Vec<u8>> {
-    if let Some(fs_cap) = fs {
-        return fs_cap.read_asset(filename);
-    }
-    if let Some(asset_dir) = std::env::var_os("V2RAY_LOCATION_ASSET") {
-        let p = PathBuf::from(asset_dir).join(filename);
-        if p.exists() {
-            return Ok(std::fs::read(p)?);
-        }
-    }
-    Ok(std::fs::read(filename)?)
-}
-
-fn resolve_asset_file_path(fs: Option<&dyn FileSystemCapability>, filename: &str) -> Option<PathBuf> {
-    let p = Path::new(filename);
-    if p.is_absolute() && p.exists() {
-        return Some(p.to_path_buf());
-    }
-    if let Some(asset_dir) = std::env::var_os("V2RAY_LOCATION_ASSET") {
-        let candidate = PathBuf::from(asset_dir).join(filename);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    if let Some(base_dir) = fs.and_then(|f| f.base_dir()) {
-        let candidate = base_dir.join(filename);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    if fs.is_none() && p.exists() {
-        return Some(p.to_path_buf());
-    }
-    None
+    let fs_cap = fs.ok_or_else(|| {
+        V2Error::RestrictedMode(format!(
+            "filesystem access to geodata asset `{filename}` is prohibited without a FileSystemCapability"
+        ))
+    })?;
+    fs_cap.read_asset(filename)
 }
 
 /// Standard full-file Protobuf GeoData loader (`infra/conf/geodata/standard`).
@@ -211,9 +182,12 @@ impl GeoDataLoader for StandardGeoLoader {
                 {
                     return Ok(builtin_private_cidrs());
                 }
-                return Err(V2Error::config(format!(
-                    "failed to open geodata file `{filename}`: {e}"
-                )));
+                return Err(match e {
+                    V2Error::RestrictedMode(_) => e,
+                    other => V2Error::config(format!(
+                        "failed to open geodata file `{filename}`: {other}"
+                    )),
+                });
             }
         };
 
@@ -237,8 +211,9 @@ impl GeoDataLoader for StandardGeoLoader {
         filename: &str,
         list_name: &str,
     ) -> V2Result<Vec<Domain>> {
-        let raw = read_asset_bytes(fs, filename).map_err(|e| {
-            V2Error::config(format!("failed to open geodata file `{filename}`: {e}"))
+        let raw = read_asset_bytes(fs, filename).map_err(|e| match e {
+            V2Error::RestrictedMode(_) => e,
+            other => V2Error::config(format!("failed to open geodata file `{filename}`: {other}")),
         })?;
         let list = GeoSiteList::decode(raw.as_slice())?;
         for site in list.entry {
@@ -413,11 +388,6 @@ impl MemConservativeGeoLoader {
         filename: &str,
         code: &str,
     ) -> Result<Vec<u8>, Result<ScanGeoError, V2Error>> {
-        if let Some(disk_path) = resolve_asset_file_path(fs, filename) {
-            let file = File::open(&disk_path).map_err(|e| Err(V2Error::Io(e)))?;
-            let total_len = file.metadata().ok().map(|m| m.len());
-            return scan_single_geodata_entry(file, total_len, code).map_err(Ok);
-        }
         let raw = read_asset_bytes(fs, filename).map_err(Err)?;
         let len = raw.len() as u64;
         scan_single_geodata_entry(Cursor::new(raw), Some(len), code).map_err(Ok)
@@ -544,6 +514,8 @@ mod tests {
     use v2ray_proto::v2ray::core::app::router::routercommon::domain::{
         attribute::TypedValue, Attribute, Type as DomainType,
     };
+
+    use std::path::Path;
 
     struct InMemoryFs {
         assets: HashMap<String, Vec<u8>>,

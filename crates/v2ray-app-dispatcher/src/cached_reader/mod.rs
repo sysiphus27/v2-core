@@ -129,20 +129,29 @@ impl CachedReader {
         let (out_rx, out_tx) = pipe(opts);
         tokio::spawn(async move {
             loop {
-                match self.read_multi_buffer().await {
-                    Ok(Some(mb)) => {
-                        if out_tx.write_multi_buffer(mb).await.is_err() {
-                            self.interrupt();
-                            return;
+                tokio::select! {
+                    biased;
+                    () = out_tx.closed_or_errored() => {
+                        self.interrupt();
+                        return;
+                    }
+                    res = self.read_multi_buffer() => {
+                        match res {
+                            Ok(Some(mb)) => {
+                                if out_tx.write_multi_buffer(mb).await.is_err() {
+                                    self.interrupt();
+                                    return;
+                                }
+                            }
+                            Ok(None) => {
+                                out_tx.close();
+                                return;
+                            }
+                            Err(_) => {
+                                out_tx.interrupt();
+                                return;
+                            }
                         }
-                    }
-                    Ok(None) => {
-                        out_tx.close();
-                        return;
-                    }
-                    Err(_) => {
-                        out_tx.interrupt();
-                        return;
                     }
                 }
             }

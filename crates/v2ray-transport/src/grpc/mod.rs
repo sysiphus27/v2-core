@@ -6,9 +6,10 @@ use h2::{client, server, RecvStream, SendStream};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use prost::Message as _;
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -27,11 +28,12 @@ pub struct GrpcTransport;
 const MAX_GRPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_CHUNK_PAYLOAD: usize = 32 * 1024;
 
-/// Format dynamic Gun gRPC URI path `/{service_name}/Tun` (defaulting `service_name` to `"GunService"`).
+/// Format dynamic Gun gRPC URI path `/{service_name}/Tun` (matching Go `customServiceName.go:30`,
+/// which produces `"//Tun"` when `service_name` is empty).
 pub fn build_gun_tun_path(service_name: &str) -> String {
     let trimmed = service_name.trim_start_matches('/');
     if trimmed.is_empty() {
-        "/GunService/Tun".to_owned()
+        "//Tun".to_owned()
     } else {
         format!("/{trimmed}/Tun")
     }
@@ -112,6 +114,14 @@ fn extract_grpc_config(stream_config: Option<&StreamConfig>) -> V2Result<GrpcCon
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GrpcPoolKey {
+    dest: Destination,
+    config_hash: [u8; 32],
+    sock_mark: u32,
+    proxy_tag: Option<String>,
+}
+
 /// Pooled HTTP/2 client connection entry in `ScopedTransientStorage`.
 struct PooledGrpcConn {
     sender: client::SendRequest<Bytes>,
@@ -120,8 +130,8 @@ struct PooledGrpcConn {
 }
 
 struct GrpcConnectionPool {
-    conns: DashMap<Destination, Arc<PooledGrpcConn>>,
-     dial_lock: tokio::sync::Mutex<()>,
+    conns: DashMap<GrpcPoolKey, Arc<PooledGrpcConn>>,
+    dial_lock: tokio::sync::Mutex<()>,
 }
 
 impl GrpcConnectionPool {
@@ -151,34 +161,50 @@ impl TransientLifecycle for GrpcConnectionPool {
 async fn get_or_dial_grpc_h2_sender(
     ctx: &SessionContext,
     dest: &Destination,
+    pool_key: &GrpcPoolKey,
     grpc_cfg: &GrpcConfig,
     stream_config: Option<&StreamConfig>,
     env: &TransportEnv,
     instance: &InstanceHandle,
-) -> V2Result<(client::SendRequest<Bytes>, ConnectionMeta)> {
+    allow_pool_reuse: bool,
+) -> V2Result<(
+    Arc<GrpcConnectionPool>,
+    client::SendRequest<Bytes>,
+    Arc<PooledGrpcConn>,
+    ConnectionMeta,
+    bool,
+)> {
     let pool = env
         .transient_storage()
         .get_or_insert_lifecycle("grpc-transport-connection-pool", || {
             Arc::new(GrpcConnectionPool::new())
         });
 
-    if let Some(existing) = pool.conns.get(dest) {
-        let entry = Arc::clone(existing.value());
-        drop(existing);
-        if let Ok(ready_sender) = entry.sender.clone().ready().await {
-            return Ok((ready_sender, entry.meta.clone()));
+    if allow_pool_reuse {
+        if let Some(existing) = pool.conns.get(pool_key) {
+            let entry = Arc::clone(existing.value());
+            drop(existing);
+            if let Ok(ready_sender) = entry.sender.clone().ready().await {
+                let meta = entry.meta.clone();
+                return Ok((Arc::clone(&pool), ready_sender, entry, meta, true));
+            }
+            pool.conns
+                .remove_if(pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
-        pool.conns.remove(dest);
     }
 
     let _guard = pool.dial_lock.lock().await;
-    if let Some(existing) = pool.conns.get(dest) {
-        let entry = Arc::clone(existing.value());
-        drop(existing);
-        if let Ok(ready_sender) = entry.sender.clone().ready().await {
-            return Ok((ready_sender, entry.meta.clone()));
+    if allow_pool_reuse {
+        if let Some(existing) = pool.conns.get(pool_key) {
+            let entry = Arc::clone(existing.value());
+            drop(existing);
+            if let Ok(ready_sender) = entry.sender.clone().ready().await {
+                let meta = entry.meta.clone();
+                return Ok((Arc::clone(&pool), ready_sender, entry, meta, true));
+            }
+            pool.conns
+                .remove_if(pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
-        pool.conns.remove(dest);
     }
 
     let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
@@ -211,45 +237,50 @@ async fn get_or_dial_grpc_h2_sender(
         .map_err(|e| V2Error::protocol(format!("gRPC H2 client handshake failed: {e}")))?;
 
     let conn_cancel = env.instance_cancel().child_token();
-    let driver_cancel = conn_cancel.clone();
+    let entry = Arc::new(PooledGrpcConn {
+        sender: sender.clone(),
+        meta: meta.clone(),
+        cancel: conn_cancel.clone(),
+    });
+
+    let driver_cancel = conn_cancel;
     let pool_weak = Arc::downgrade(&pool);
-    let dest_key = dest.clone();
+    let entry_weak = Arc::downgrade(&entry);
+    let key_clone = pool_key.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = driver_cancel.cancelled() => {}
             _ = h2_conn => {}
         }
         if let Some(p) = pool_weak.upgrade() {
-            p.conns.remove(&dest_key);
+            p.conns
+                .remove_if(&key_clone, |_, cur| Weak::ptr_eq(&Arc::downgrade(cur), &entry_weak));
         }
     });
 
     let ready_sender = sender
-        .clone()
         .ready()
         .await
         .map_err(|e| V2Error::protocol(format!("gRPC H2 sender not ready: {e}")))?;
 
-    pool.conns.insert(
-        dest.clone(),
-        Arc::new(PooledGrpcConn {
-            sender,
-            meta: meta.clone(),
-            cancel: conn_cancel,
-        }),
-    );
+    pool.conns.insert(pool_key.clone(), Arc::clone(&entry));
 
-    Ok((ready_sender, meta))
+    Ok((Arc::clone(&pool), ready_sender, entry, meta, false))
+}
+
+enum GunRecvState {
+    PendingResponse(client::ResponseFuture),
+    Active(RecvStream),
+    Eof,
 }
 
 /// Bidirectional `AsyncRead + AsyncWrite` stream over an `h2` stream framing `Hunk` messages.
 pub struct GunH2Stream {
     send: SendStream<Bytes>,
-    recv: RecvStream,
+    recv: GunRecvState,
     raw_wire_rx: BytesMut,
     decoded_rx: BytesMut,
     is_server: bool,
-    eof: bool,
     sent_eos: bool,
 }
 
@@ -257,11 +288,24 @@ impl GunH2Stream {
     pub fn new(send: SendStream<Bytes>, recv: RecvStream, is_server: bool) -> Self {
         Self {
             send,
-            recv,
+            recv: GunRecvState::Active(recv),
             raw_wire_rx: BytesMut::with_capacity(8192),
             decoded_rx: BytesMut::with_capacity(8192),
             is_server,
-            eof: false,
+            sent_eos: false,
+        }
+    }
+
+    /// Client-side Gun stream with lazy `ResponseFuture` resolution in `poll_read` (REV-P0-30),
+    /// matching Go `gun.go` so the client can immediately write proxy handshake bytes before the
+    /// server flushes HTTP/2 response headers.
+    pub fn new_client_lazy(send: SendStream<Bytes>, resp_fut: client::ResponseFuture) -> Self {
+        Self {
+            send,
+            recv: GunRecvState::PendingResponse(resp_fut),
+            raw_wire_rx: BytesMut::with_capacity(8192),
+            decoded_rx: BytesMut::with_capacity(8192),
+            is_server: false,
             sent_eos: false,
         }
     }
@@ -284,41 +328,76 @@ impl AsyncRead for GunH2Stream {
                 return Poll::Ready(Ok(()));
             }
 
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-
-            match this.recv.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.eof = true;
-                    // Drain any trailing buffered frames; if partial bytes remain, fail cleanly.
-                    if !this.raw_wire_rx.is_empty()
-                        && !try_decode_gun_hunk_frame(&mut this.raw_wire_rx, &mut this.decoded_rx)?
-                        && !this.raw_wire_rx.is_empty()
-                    {
+            match &mut this.recv {
+                GunRecvState::Eof => return Poll::Ready(Ok(())),
+                GunRecvState::PendingResponse(fut) => match Pin::new(fut).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        this.recv = GunRecvState::Eof;
                         return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated gRPC Gun frame at stream EOF",
+                            io::ErrorKind::BrokenPipe,
+                            format!("gRPC response header error: {e}"),
                         )));
                     }
-                    if this.decoded_rx.is_empty() {
-                        return Poll::Ready(Ok(()));
+                    Poll::Ready(Ok(resp)) => {
+                        if resp.status() != StatusCode::OK {
+                            let status = resp.status();
+                            this.recv = GunRecvState::Eof;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("gRPC Gun unexpected HTTP status {status}"),
+                            )));
+                        }
+                        if let Some(grpc_status) = resp.headers().get("grpc-status") {
+                            if grpc_status.as_bytes() != b"0" {
+                                let status_str =
+                                    String::from_utf8_lossy(grpc_status.as_bytes()).into_owned();
+                                this.recv = GunRecvState::Eof;
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::ConnectionRefused,
+                                    format!("gRPC Gun trailers-only error status={status_str}"),
+                                )));
+                            }
+                        }
+                        this.recv = GunRecvState::Active(resp.into_body());
                     }
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        format!("gRPC H2 recv error: {e}"),
-                    )));
-                }
-                Poll::Ready(Some(Ok(chunk))) => {
-                    let len = chunk.len();
-                    if len > 0 {
-                        let _ = this.recv.flow_control().release_capacity(len);
-                        this.raw_wire_rx.extend_from_slice(&chunk);
+                },
+                GunRecvState::Active(recv_stream) => match recv_stream.poll_data(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.recv = GunRecvState::Eof;
+                        // Drain any trailing buffered frames; if partial bytes remain, fail cleanly.
+                        if !this.raw_wire_rx.is_empty()
+                            && !try_decode_gun_hunk_frame(
+                                &mut this.raw_wire_rx,
+                                &mut this.decoded_rx,
+                            )?
+                            && !this.raw_wire_rx.is_empty()
+                        {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated gRPC Gun frame at stream EOF",
+                            )));
+                        }
+                        if this.decoded_rx.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
                     }
-                }
+                    Poll::Ready(Some(Err(e))) => {
+                        this.recv = GunRecvState::Eof;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("gRPC H2 recv error: {e}"),
+                        )));
+                    }
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        let len = chunk.len();
+                        if len > 0 {
+                            let _ = recv_stream.flow_control().release_capacity(len);
+                            this.raw_wire_rx.extend_from_slice(&chunk);
+                        }
+                    }
+                },
             }
         }
     }
@@ -394,6 +473,10 @@ impl TransportPlugin for GrpcTransport {
         "grpc"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -403,8 +486,12 @@ impl TransportPlugin for GrpcTransport {
         instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let grpc_cfg = extract_grpc_config(stream_config)?;
-        let (mut sender, meta) =
-            get_or_dial_grpc_h2_sender(ctx, &dest, &grpc_cfg, stream_config, env, instance).await?;
+        let pool_key = GrpcPoolKey {
+            dest: dest.clone(),
+            config_hash: internet::stream_config_pool_hash(stream_config),
+            sock_mark: ctx.sockopt.mark,
+            proxy_tag: tagged::get_transport_layer_proxy_tag(ctx).map(ToOwned::to_owned),
+        };
 
         let tun_path = build_gun_tun_path(&grpc_cfg.service_name);
         let authority = if !grpc_cfg.host.is_empty() {
@@ -422,34 +509,50 @@ impl TransportPlugin for GrpcTransport {
         };
         let uri = format!("{scheme}://{authority}{tun_path}");
 
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .header("user-agent", "grpc-go/1.64.0")
-            .body(())
-            .map_err(|e| V2Error::config(format!("invalid gRPC Gun request: {e}")))?;
+        for attempt in 0..2 {
+            let allow_pool_reuse = attempt == 0;
+            let (pool, mut sender, entry, meta, from_pool) = get_or_dial_grpc_h2_sender(
+                ctx,
+                &dest,
+                &pool_key,
+                &grpc_cfg,
+                stream_config,
+                env,
+                instance,
+                allow_pool_reuse,
+            )
+            .await?;
 
-        let (resp_fut, send_stream) = sender
-            .send_request(req, false)
-            .map_err(|e| V2Error::protocol(format!("gRPC send_request failed: {e}")))?;
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .header("user-agent", "grpc-go/1.64.0")
+                .body(())
+                .map_err(|e| V2Error::config(format!("invalid gRPC Gun request: {e}")))?;
 
-        let resp = resp_fut
-            .await
-            .map_err(|e| V2Error::protocol(format!("gRPC response header error: {e}")))?;
-        if resp.status() != StatusCode::OK {
-            return Err(V2Error::protocol(format!(
-                "gRPC Gun unexpected HTTP status {}",
-                resp.status()
-            )));
+            match sender.send_request(req, false) {
+                Ok((resp_fut, send_stream)) => {
+                    // REV-P0-30: Do NOT await `resp_fut` here! Return immediately with lazy
+                    // `ResponseFuture` resolved in `GunH2Stream::poll_read` (matching Go `gun.go`).
+                    return Ok((
+                        Box::new(GunH2Stream::new_client_lazy(send_stream, resp_fut)),
+                        meta,
+                    ));
+                }
+                Err(e) => {
+                    pool.conns
+                        .remove_if(&pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
+                    if from_pool && attempt == 0 {
+                        continue;
+                    }
+                    return Err(V2Error::protocol(format!("gRPC send_request failed: {e}")));
+                }
+            }
         }
 
-        let recv_stream = resp.into_body();
-        Ok((
-            Box::new(GunH2Stream::new(send_stream, recv_stream, false)),
-            meta,
-        ))
+        Err(V2Error::protocol("gRPC send_request failed after retry"))
     }
 
     async fn listen_stream(
@@ -670,5 +773,96 @@ mod tests {
         }
 
         listener.close().await.unwrap();
+    }
+
+    #[test]
+    fn test_grpc_empty_service_name_defaults_to_double_slash_tun() {
+        assert_eq!(build_gun_tun_path(""), "//Tun");
+        assert_eq!(build_gun_tun_path("/"), "//Tun");
+        assert_eq!(build_gun_tun_path("GunService"), "/GunService/Tun");
+        assert_eq!(build_gun_tun_path("/CustomSvc"), "/CustomSvc/Tun");
+    }
+
+    #[tokio::test]
+    async fn test_grpc_lazy_response_headers_no_go_interop_deadlock() {
+        // Simulate official Go gRPC server behavior: do NOT send HTTP/2 200 OK response headers
+        // until the client writes its first Gun Hunk frame!
+        let mut reg = v2ray_core::ComponentRegistry::new();
+        crate::register(&mut reg);
+        let inst = v2ray_core::Instance::new(Default::default(), Arc::new(reg))
+            .await
+            .unwrap();
+        let env = TransportEnv::standalone();
+
+        let tcp_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_ln.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let (raw_tcp, _) = tcp_ln.accept().await.unwrap();
+            let mut h2_srv = server::handshake(raw_tcp).await.unwrap();
+            while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                tokio::spawn(async move {
+                    // Verify empty service_name sent `//Tun`!
+                    assert_eq!(req.uri().path(), "//Tun");
+
+                    // Read first Gun Hunk frame BEFORE sending HTTP/2 200 OK response headers!
+                    let mut recv = req.into_body();
+                    let mut raw = BytesMut::new();
+                    let mut decoded = BytesMut::new();
+                    while decoded.len() < 11 {
+                        let chunk = recv.data().await.unwrap().unwrap();
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                        raw.extend_from_slice(&chunk);
+                        while try_decode_gun_hunk_frame(&mut raw, &mut decoded).unwrap() {}
+                    }
+                    assert_eq!(&decoded[..11], b"client-1st!");
+
+                    // Now send 200 OK headers + echoed Gun Hunk
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(encode_gun_hunk_frame(b"server-ack!"), false)
+                        .unwrap();
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                    send.send_trailers(trailers).unwrap();
+                });
+            }
+        });
+
+        let sc = StreamConfig {
+            protocol_name: "grpc".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "grpc".into(),
+                settings: Some(pack_any(&GrpcConfig::default())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Must NOT block/deadlock inside `dial_stream`!
+        let (mut client, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            internet::dial_stream(
+                &SessionContext::new(),
+                Destination::from_socket_addr(Network::Tcp, addr),
+                Some(&sc),
+                &env,
+                &inst.handle(),
+            ),
+        )
+        .await
+        .expect("dial_stream must not deadlock waiting for response headers")
+        .unwrap();
+
+        client.write_all(b"client-1st!").await.unwrap();
+        let mut reply = [0u8; 11];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"server-ack!");
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), srv_task).await;
     }
 }

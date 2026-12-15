@@ -1,11 +1,6 @@
-pub mod doq_crypto;
-
 use crate::cache::DnsWireTransport;
 use async_trait::async_trait;
 use bytes::Bytes;
-use doq_crypto::{
-    pure_rust_quic_crypto_provider, PureHmacSha256Key, PureRustQuicClientConfig,
-};
 use http::{header, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -21,18 +16,23 @@ use v2ray_common::{
     Address, Destination, InboundSessionInfo, IoBuffer, LinkAsyncStream, MultiBuffer,
     SessionContext, V2Error, V2Result,
 };
-use v2ray_core::{BoxedTransportStream, Dispatcher, InstanceHandle, IpOption, TransportEnv};
+use v2ray_core::{BoxedTransportStream, Dispatcher, InstanceHandle, IpOption};
 
 pub const ATTR_MUX_PREFERRED: &str = "__v2ray.mux_preferred";
 pub const ATTR_MUX_PREFERRED_PUBLIC: &str = "mux_preferred";
 
-fn build_dns_session_ctx(inbound_tag: &str, mux_preferred: bool) -> SessionContext {
+fn build_dns_session_ctx(
+    inbound_tag: &str,
+    protocol: &str,
+    mux_preferred: bool,
+) -> SessionContext {
     let mut ctx = SessionContext::new();
     if !inbound_tag.is_empty() {
         ctx.inbound = Some(InboundSessionInfo::new(inbound_tag));
     }
+    ctx.content.protocol = Some(Arc::from(protocol));
     // CRITICAL anti-recursion guard: prevents `Router` (`IpOnDemand` / `IpIfNonMatch`)
-    // from calling back into `DnsClient` while routing DNS upstream connections!
+    // and `sockopt` from calling back into `DnsClient` while routing DNS upstream connections!
     ctx.content.skip_dns_resolve = true;
     if mux_preferred {
         ctx.content
@@ -52,7 +52,7 @@ fn default_webpki_root_store() -> RootCertStore {
 }
 
 pub fn build_default_rustls_client_config(alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls_rustcrypto::provider());
+    let provider = v2ray_transport::tls::pure_rust_crypto_provider();
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("valid TLS protocol versions")
@@ -63,7 +63,7 @@ pub fn build_default_rustls_client_config(alpn: Vec<Vec<u8>>) -> Arc<rustls::Cli
 }
 
 pub fn build_default_doq_tls_config() -> Arc<rustls::ClientConfig> {
-    let provider = pure_rust_quic_crypto_provider();
+    let provider = v2ray_transport::tls::pure_rust_crypto_provider();
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 supported")
@@ -73,40 +73,79 @@ pub fn build_default_doq_tls_config() -> Arc<rustls::ClientConfig> {
     Arc::new(cfg)
 }
 
-async fn dial_local_tcp(dest: &Destination, instance: Option<&InstanceHandle>) -> V2Result<BoxedTransportStream> {
-    if let Some(inst) = instance {
-        let ctx = build_dns_session_ctx("", false);
-        let env = TransportEnv::standalone();
-        if let Ok((s, _)) =
-            v2ray_transport::internet::dial_stream(&ctx, dest.clone(), None, &env, inst).await
-        {
-            return Ok(s);
+/// Resolve an upstream DNS server's own address strictly via OS `tokio::net::lookup_host`
+/// (`REV-P0-16`) so local DNS transports NEVER deadlock by recursively calling `DnsClient`.
+async fn resolve_os_socket_addrs(dest: &Destination) -> V2Result<Vec<SocketAddr>> {
+    match &dest.address {
+        Address::Ip(ip) => Ok(vec![SocketAddr::new(*ip, dest.port)]),
+        Address::Domain(d) => {
+            if let Ok(ip) = d.parse::<IpAddr>() {
+                return Ok(vec![SocketAddr::new(ip, dest.port)]);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((d.as_ref(), dest.port))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(V2Error::NotFound(format!(
+                    "OS DNS lookup returned no addresses for `{d}`"
+                )));
+            }
+            Ok(addrs)
         }
     }
-    let target_str = match &dest.address {
-        Address::Ip(ip) => SocketAddr::new(*ip, dest.port).to_string(),
-        Address::Domain(d) => format!("{d}:{}", dest.port),
-    };
-    let stream = tokio::net::TcpStream::connect(&target_str).await?;
-    let _ = stream.set_nodelay(true);
-    Ok(Box::new(stream))
+}
+
+async fn dial_local_tcp(dest: &Destination) -> V2Result<BoxedTransportStream> {
+    let addrs = resolve_os_socket_addrs(dest).await?;
+    let mut last_err = None;
+    for sa in addrs {
+        match tokio::net::TcpStream::connect(sa).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(Box::new(stream));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(V2Error::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "failed to connect local TCP DNS upstream",
+        )
+    })))
 }
 
 async fn dial_proxied_or_local_tcp(
     dest: &Destination,
     local_mode: bool,
     inbound_tag: &str,
+    protocol: &str,
     mux_preferred: bool,
     instance: Option<&InstanceHandle>,
 ) -> V2Result<BoxedTransportStream> {
     if !local_mode {
         if let Some(disp) = instance.and_then(|h| h.get_feature::<dyn Dispatcher>()) {
-            let ctx = build_dns_session_ctx(inbound_tag, mux_preferred);
+            let ctx = build_dns_session_ctx(inbound_tag, protocol, mux_preferred);
             let link = disp.dispatch(ctx, dest.clone()).await?;
             return Ok(Box::new(LinkAsyncStream::new(link)));
         }
     }
-    dial_local_tcp(dest, instance).await
+    dial_local_tcp(dest).await
+}
+
+fn normalize_socket_addr(sa: SocketAddr) -> SocketAddr {
+    match sa {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => sa,
+        },
+        v4 => v4,
+    }
+}
+
+#[inline]
+fn udp_peer_matches(peer: SocketAddr, expected: SocketAddr) -> bool {
+    normalize_socket_addr(peer) == normalize_socket_addr(expected)
 }
 
 // ============================================================================
@@ -165,13 +204,12 @@ impl UdpDnsTransport {
     }
 
     async fn exchange_direct(&self, req_wire: &[u8]) -> V2Result<Vec<u8>> {
-        let remote_sa = match &self.dest.address {
-            Address::Ip(ip) => SocketAddr::new(*ip, self.dest.port),
-            Address::Domain(d) => tokio::net::lookup_host((d.as_ref(), self.dest.port))
-                .await?
-                .next()
-                .ok_or_else(|| V2Error::NotFound(format!("cannot resolve UDP DNS host `{d}`")))?,
-        };
+        let remote_sa = *resolve_os_socket_addrs(&self.dest)
+            .await?
+            .first()
+            .ok_or_else(|| {
+                V2Error::NotFound(format!("cannot resolve UDP DNS host `{}`", self.dest.address))
+            })?;
         let bind_sa = if remote_sa.is_ipv4() {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         } else {
@@ -180,9 +218,16 @@ impl UdpDnsTransport {
         let sock = tokio::net::UdpSocket::bind(bind_sa).await?;
         sock.send_to(req_wire, remote_sa).await?;
         let mut buf = vec![0u8; 4096];
-        let (n, _) = sock.recv_from(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
+        // REV-P2-05: Validate received UDP datagram source matches the queried upstream server
+        // address; loop and ignore spoofed datagrams from unexpected peers until timeout.
+        loop {
+            let (n, peer) = sock.recv_from(&mut buf).await?;
+            if !udp_peer_matches(peer, remote_sa) {
+                continue;
+            }
+            buf.truncate(n);
+            return Ok(buf);
+        }
     }
 }
 
@@ -205,7 +250,7 @@ impl DnsWireTransport for UdpDnsTransport {
                     .as_ref()
                     .and_then(|h| h.get_feature::<dyn Dispatcher>())
                 {
-                    let ctx = build_dns_session_ctx(inbound_tag, false);
+                    let ctx = build_dns_session_ctx(inbound_tag, "dns", false);
                     let link = disp.dispatch(ctx, self.dest.clone()).await?;
                     let mut b = IoBuffer::from_slice(req_wire);
                     b.endpoint = Some(self.dest.clone());
@@ -305,6 +350,7 @@ impl DnsWireTransport for TcpDnsTransport {
                 &self.dest,
                 self.local_mode,
                 inbound_tag,
+                "dns",
                 false,
                 self.instance.as_ref(),
             )
@@ -422,11 +468,12 @@ impl DohDnsTransport {
     }
 
     async fn exchange_once(&self, req_wire: &[u8], inbound_tag: &str) -> V2Result<Vec<u8>> {
-        // Fast path: reuse pooled HTTP/2 connection if healthy!
+        // Fast path: reuse pooled HTTP/2 connection as long as `!sender.is_closed()` (`REV-P1-09`),
+        // avoiding false eviction when concurrent multiplexed requests share the same H2 connection!
         let cached_sender = {
             let mut g = self.h2_sender.lock().await;
             if let Some(sender) = g.as_ref() {
-                if sender.is_ready() {
+                if !sender.is_closed() {
                     Some(sender.clone())
                 } else {
                     *g = None;
@@ -442,20 +489,27 @@ impl DohDnsTransport {
             let uri: Uri = format!("{scheme}://{}{}", self.authority, self.path_and_query)
                 .parse()
                 .map_err(|e| V2Error::protocol(format!("invalid DoH URI: {e}")))?;
-            let req = self.build_post_request(uri, req_wire)?;
-            if let Ok(resp) = sender.send_request(req).await {
-                return Self::read_doh_response(resp).await;
+            if sender.ready().await.is_ok() {
+                let req = self.build_post_request(uri, req_wire)?;
+                if let Ok(resp) = sender.send_request(req).await {
+                    return Self::read_doh_response(resp).await;
+                }
             }
-            // Stale H2 stream -> evict and reconnect below.
-            *self.h2_sender.lock().await = None;
+            // Only evict the cached handle if it is closed, preserving any fresh replacement.
+            let mut g = self.h2_sender.lock().await;
+            if g.as_ref().is_some_and(|s| s.is_closed()) {
+                *g = None;
+            }
         }
 
-        //Proxied `https://` / `h2c://` sets `mux_preferred = true` per Go `nameserver_doh.go:258`!
+        // Proxied `https://` / `h2c://` sets `mux_preferred = true` per Go `nameserver_doh.go:258`!
         let mux_preferred = !self.local_mode;
+        let proto = if self.use_tls { "tls" } else { "http" };
         let tcp_stream = dial_proxied_or_local_tcp(
             &self.dest,
             self.local_mode,
             inbound_tag,
+            proto,
             mux_preferred,
             self.instance.as_ref(),
         )
@@ -580,11 +634,11 @@ impl DoqDnsTransport {
     ) -> V2Result<Self> {
         let parsed = Url::parse(raw_url)
             .map_err(|e| V2Error::config(format!("invalid DoQ server URL `{raw_url}`: {e}")))?;
-        if !parsed.scheme().eq_ignore_ascii_case("quic+local")
-            && !parsed.scheme().eq_ignore_ascii_case("quic")
-        {
+        // REV-P0-17: Strictly permit ONLY `quic+local://` (matching Go `app/dns/nameserver.go:71`);
+        // rejecting non-local `quic://` prevents silent local UDP DNS leaks.
+        if !parsed.scheme().eq_ignore_ascii_case("quic+local") {
             return Err(V2Error::config(format!(
-                "unsupported DoQ scheme `{}` in `{raw_url}`",
+                "unsupported DoQ scheme `{}` in `{raw_url}` (only `quic+local://` is supported)",
                 parsed.scheme()
             )));
         }
@@ -599,8 +653,7 @@ impl DoqDnsTransport {
         let port = parsed.port().unwrap_or(Self::DEFAULT_DOQ_PORT);
 
         let tls_cfg = custom_tls.unwrap_or_else(build_default_doq_tls_config);
-        let quic_crypto = Arc::new(PureRustQuicClientConfig::new(tls_cfg));
-        let client_cfg = quinn::ClientConfig::new(quic_crypto);
+        let client_cfg = v2ray_transport::quic::build_pure_rust_quinn_client_config(tls_cfg)?;
 
         Ok(Self {
             name: raw_url.to_owned(),
@@ -639,8 +692,7 @@ impl DoqDnsTransport {
         let std_sock = std::net::UdpSocket::bind(bind_sa)?;
         std_sock.set_nonblocking(true)?;
 
-        let reset_key = Arc::new(PureHmacSha256Key::new(b"v2ray-doq-client-reset-key"));
-        let ep_cfg = quinn::EndpointConfig::new(reset_key);
+        let ep_cfg = v2ray_transport::quic::build_pure_rust_quinn_endpoint_config();
         let endpoint = quinn::Endpoint::new(
             ep_cfg,
             None,
@@ -725,12 +777,12 @@ impl DnsWireTransport for DoqDnsTransport {
 mod tests {
     use super::*;
     use crate::cache::{decode_dns_response, encode_dns_query};
-    use doq_crypto::{PureRustQuicServerConfig, PureTokenKey};
     use hickory_proto::op::{Header, Message, ResponseCode};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{RData, Record, RecordType};
     use hickory_proto::serialize::binary::BinDecodable;
     use hyper::service::service_fn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn tcp_dns_framing_handles_unsigned_u16_gt_32767_bytes() {
@@ -769,46 +821,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doh_h2c_transport_end_to_end_http2_post_roundtrip() {
+    async fn doh_h2c_transport_end_to_end_http2_post_and_concurrent_reuse() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let acc_c = Arc::clone(&accepted);
 
         tokio::spawn(async move {
-            if let Ok((tcp, _)) = listener.accept().await {
-                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    assert_eq!(req.method(), Method::POST);
-                    assert_eq!(req.uri().path(), "/dns-query");
-                    assert_eq!(
-                        req.headers()
-                            .get(header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok()),
-                        Some("application/dns-message")
-                    );
-                    let req_bytes = req.into_body().collect().await.unwrap().to_bytes();
-                    let ans = build_mock_dns_answer(&req_bytes, Ipv4Addr::new(8, 8, 4, 4));
-                    Ok::<_, std::convert::Infallible>(
-                        http::Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "application/dns-message")
-                            .body(Full::new(Bytes::from(ans)))
-                            .unwrap(),
-                    )
+            while let Ok((tcp, _)) = listener.accept().await {
+                acc_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        assert_eq!(req.method(), Method::POST);
+                        assert_eq!(req.uri().path(), "/dns-query");
+                        assert_eq!(
+                            req.headers()
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("application/dns-message")
+                        );
+                        let req_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let ans = build_mock_dns_answer(&req_bytes, Ipv4Addr::new(8, 8, 4, 4));
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/dns-message")
+                                .body(Full::new(Bytes::from(ans)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
                 });
-                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tcp), svc)
-                    .await;
             }
         });
 
-        let doh =
-            DohDnsTransport::from_url(&format!("h2c+local://{addr}/dns-query"), None).unwrap();
-        let q = encode_dns_query("doh.v2ray.test", RecordType::A, 0, None).unwrap();
-        let resp_wire = doh
-            .exchange(&q, "dns-in", Duration::from_secs(4))
+        let doh = Arc::new(
+            DohDnsTransport::from_url(&format!("h2c+local://localhost:{}/dns-query", addr.port()), None)
+                .unwrap(),
+        );
+        // Prime pooled H2 connection
+        let q0 = encode_dns_query("doh0.v2ray.test", RecordType::A, 0, None).unwrap();
+        let r0 = doh.exchange(&q0, "dns-in", Duration::from_secs(4)).await.unwrap();
+        assert_eq!(
+            decode_dns_response(&r0, RecordType::A).unwrap().ips,
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))]
+        );
+
+        // Fire 6 concurrent queries -> MUST multiplex over the SAME single H2 connection (`!is_closed()`)!
+        let mut futs = Vec::new();
+        for i in 0..6 {
+            let d = Arc::clone(&doh);
+            futs.push(tokio::spawn(async move {
+                let q = encode_dns_query(&format!("doh{i}.v2ray.test"), RecordType::A, 0, None)
+                    .unwrap();
+                let resp = d.exchange(&q, "dns-in", Duration::from_secs(4)).await.unwrap();
+                decode_dns_response(&resp, RecordType::A).unwrap().ips
+            }));
+        }
+        for f in futs {
+            assert_eq!(f.await.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))]);
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "REV-P1-09: concurrent DoH requests must multiplex on 1 H2 connection without eviction"
+        );
+    }
+
+    #[test]
+    fn dns_session_ctx_populates_protocol_and_skip_dns_resolve() {
+        let ctx_dns = build_dns_session_ctx("dns-tag", "dns", false);
+        assert_eq!(ctx_dns.content.protocol.as_deref(), Some("dns"));
+        assert!(ctx_dns.content.skip_dns_resolve);
+        assert_eq!(ctx_dns.inbound_tag(), Some("dns-tag"));
+
+        let ctx_doh = build_dns_session_ctx("doh-tag", "tls", true);
+        assert_eq!(ctx_doh.content.protocol.as_deref(), Some("tls"));
+        assert!(ctx_doh.content.skip_dns_resolve);
+        assert_eq!(
+            ctx_doh
+                .content
+                .attributes
+                .get(ATTR_MUX_PREFERRED)
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn doq_rejects_non_local_quic_scheme() {
+        assert!(
+            DoqDnsTransport::from_url("quic://dns.adguard.com:853").is_err(),
+            "REV-P0-17: non-local quic:// must be strictly rejected"
+        );
+        assert!(DoqDnsTransport::from_url("quic+local://127.0.0.1:853").is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_dns_ignores_spoofed_source_addr_and_returns_genuine_upstream_reply() {
+        let genuine_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let genuine_addr = genuine_srv.local_addr().unwrap();
+        let spoof_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, client_peer)) = genuine_srv.recv_from(&mut buf).await {
+                // Spoofed attacker sends a poisoned reply FIRST from a different source port!
+                let poisoned = build_mock_dns_answer(&buf[..n], Ipv4Addr::new(6, 6, 6, 6));
+                let _ = spoof_srv.send_to(&poisoned, client_peer).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                // Real upstream replies slightly later with the authentic IP!
+                let genuine = build_mock_dns_answer(&buf[..n], Ipv4Addr::new(1, 1, 1, 1));
+                let _ = genuine_srv.send_to(&genuine, client_peer).await;
+            }
+        });
+
+        let udp = UdpDnsTransport::new(
+            Destination::udp(Address::Ip(genuine_addr.ip()), genuine_addr.port()),
+            true,
+            None,
+        );
+        let q = encode_dns_query("spoof-check.test", RecordType::A, 0x4242, None).unwrap();
+        let resp = udp
+            .exchange(&q, "dns-in", Duration::from_secs(2))
             .await
             .unwrap();
-        let parsed = decode_dns_response(&resp_wire, RecordType::A).unwrap();
-        assert_eq!(parsed.ips, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))]);
+        let parsed = decode_dns_response(&resp, RecordType::A).unwrap();
+        assert_eq!(
+            parsed.ips,
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            "REV-P2-05: spoofed UDP packet from non-upstream peer must be ignored"
+        );
     }
 
     #[derive(Debug)]
@@ -854,12 +1000,11 @@ mod tests {
     }
 
     // Minimal pre-generated Ed25519 self-signed X.509 v3 DER certificate & PKCS#8 v1 DER private key
-    // for `localhost` so we can run a 100% live Pure-Rust QUIC (`quinn` + `rustls-rustcrypto`) DoQ test!
+    // for `localhost` so we can run a 100% live Pure-Rust QUIC (`quinn` + `v2ray_transport::quic`) DoQ test!
     fn generate_ed25519_test_cert_and_key() -> (
         rustls::pki_types::CertificateDer<'static>,
         rustls::pki_types::PrivateKeyDer<'static>,
     ) {
-        // RFC 8032 §7.1 Test Vector 1 exact Ed25519 seed & public key:
         let seed: [u8; 32] = [
             0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
             0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
@@ -871,7 +1016,6 @@ mod tests {
             0xf7, 0x07, 0x51, 0x1a,
         ];
 
-        // PKCS#8 v1 Ed25519 PrivateKeyInfo DER (RFC 8410 §7):
         let mut pkcs8 = vec![
             0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
             0x04, 0x20,
@@ -879,19 +1023,17 @@ mod tests {
         pkcs8.extend_from_slice(&seed);
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into());
 
-        // RFC 8410 §4 Ed25519 SubjectPublicKeyInfo DER:
         let mut spki_bytes = vec![
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
         ];
         spki_bytes.extend_from_slice(&pubkey);
 
-        let provider = pure_rust_quic_crypto_provider();
+        let provider = v2ray_transport::tls::pure_rust_crypto_provider();
         let signing_key = provider
             .key_provider
             .load_private_key(key_der.clone_key())
-            .expect("Ed25519 PKCS#8 key loads in rustls-rustcrypto");
+            .expect("Ed25519 PKCS#8 key loads in pure_rust_crypto_provider");
 
-        // Construct minimal valid X.509 v3 TBSCertificate DER:
         fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
             let mut out = vec![tag];
             if body.len() < 128 {
@@ -904,7 +1046,6 @@ mod tests {
             out
         }
 
-        // CN=localhost Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String("localhost") } } }
         let cn_atv = [
             0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, b'l', b'o', b'c', b'a', b'l',
             b'h', b'o', b's', b't',
@@ -913,20 +1054,19 @@ mod tests {
         let name_seq = der_tlv(0x30, &rdn_set);
         let ed25519_alg = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
         let validity = [
-            0x30, 0x1e, // SEQUENCE
-            0x17, 0x0d, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
-            b'Z', 0x17, 0x0d, b'3', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
-            b'0', b'Z',
+            0x30, 0x1e, 0x17, 0x0d, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0',
+            b'0', b'0', b'Z', 0x17, 0x0d, b'3', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0',
+            b'0', b'0', b'0', b'Z',
         ];
 
         let mut tbs_inner = Vec::new();
-        tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]); // [0] v3
-        tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]); // serialNumber = 1
+        tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+        tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]);
         tbs_inner.extend_from_slice(&ed25519_alg);
-        tbs_inner.extend_from_slice(&name_seq); // issuer
+        tbs_inner.extend_from_slice(&name_seq);
         tbs_inner.extend_from_slice(&validity);
-        tbs_inner.extend_from_slice(&name_seq); // subject
-        tbs_inner.extend_from_slice(&spki_bytes); // SubjectPublicKeyInfo
+        tbs_inner.extend_from_slice(&name_seq);
+        tbs_inner.extend_from_slice(&spki_bytes);
 
         let tbs_der = der_tlv(0x30, &tbs_inner);
         let signer = signing_key
@@ -935,7 +1075,7 @@ mod tests {
         let sig = signer.sign(&tbs_der).unwrap();
 
         let mut bit_string_body = Vec::with_capacity(1 + sig.len());
-        bit_string_body.push(0x00); // 0 unused bits
+        bit_string_body.push(0x00);
         bit_string_body.extend_from_slice(&sig);
         let sig_bit_str = der_tlv(0x03, &bit_string_body);
 
@@ -951,7 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn doq_pure_rust_quinn_end_to_end_rfc9250_roundtrip() {
         let (cert_der, key_der) = generate_ed25519_test_cert_and_key();
-        let provider = pure_rust_quic_crypto_provider();
+        let provider = v2ray_transport::tls::pure_rust_crypto_provider();
 
         let mut srv_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -961,16 +1101,14 @@ mod tests {
             .unwrap();
         srv_tls.alpn_protocols = vec![b"doq".to_vec()];
 
-        let quic_srv_crypto = Arc::new(PureRustQuicServerConfig::new(Arc::new(srv_tls)));
-        let token_key = Arc::new(PureTokenKey::new([0x55; 32]));
-        let quinn_srv_cfg = quinn::ServerConfig::new(quic_srv_crypto, token_key);
+        let quinn_srv_cfg =
+            v2ray_transport::quic::build_pure_rust_quinn_server_config(Arc::new(srv_tls)).unwrap();
 
         let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_sock.set_nonblocking(true).unwrap();
         let srv_addr = std_sock.local_addr().unwrap();
 
-        let ep_cfg =
-            quinn::EndpointConfig::new(Arc::new(PureHmacSha256Key::new(b"v2ray-doq-srv-reset")));
+        let ep_cfg = v2ray_transport::quic::build_pure_rust_quinn_endpoint_config();
         let srv_endpoint = quinn::Endpoint::new(
             ep_cfg,
             Some(quinn_srv_cfg),

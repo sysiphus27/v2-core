@@ -429,24 +429,37 @@ impl Dispatcher for DefaultDispatcher {
 
                     if outcome.should_override(&sniff_req.destination_override) {
                         if let Some(domain) = &outcome.domain {
-                            ctx.content.sniffer_domain = Some(Arc::clone(domain));
-                            let overridden_addr = Address::parse(domain);
-                            if sniff_req.route_only {
-                                if let Some(out) = ctx.outbound.as_mut() {
-                                    out.route_target = Some(Destination::new(
-                                        dest.network,
-                                        overridden_addr,
-                                        dest.port,
-                                    ));
+                            let valid_domain = match Address::parse(domain) {
+                                Address::Ip(ip) => Some((Arc::clone(domain), Address::Ip(ip))),
+                                Address::Domain(_) => {
+                                    v2ray_common::strmatcher::to_domain(domain)
+                                        .ok()
+                                        .filter(|d| !d.is_empty())
+                                        .map(|norm| {
+                                            let norm_arc: Arc<str> = Arc::from(norm.as_str());
+                                            (Arc::clone(&norm_arc), Address::Domain(norm_arc))
+                                        })
                                 }
-                            } else {
-                                let prev = dest.clone();
-                                dest.address = overridden_addr;
-                                if let Some(out) = ctx.outbound.as_mut() {
-                                    if out.original_target.is_none() {
-                                        out.original_target = Some(prev);
+                            };
+                            if let Some((validated_str, overridden_addr)) = valid_domain {
+                                ctx.content.sniffer_domain = Some(validated_str);
+                                if sniff_req.route_only {
+                                    if let Some(out) = ctx.outbound.as_mut() {
+                                        out.route_target = Some(Destination::new(
+                                            dest.network,
+                                            overridden_addr,
+                                            dest.port,
+                                        ));
                                     }
-                                    out.target = dest.clone();
+                                } else {
+                                    let prev = dest.clone();
+                                    dest.address = overridden_addr;
+                                    if let Some(out) = ctx.outbound.as_mut() {
+                                        if out.original_target.is_none() {
+                                            out.original_target = Some(prev);
+                                        }
+                                        out.target = dest.clone();
+                                    }
                                 }
                             }
                         }

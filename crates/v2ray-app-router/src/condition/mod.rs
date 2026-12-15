@@ -1,13 +1,16 @@
 use crate::geoip::GeoIpMatcher;
 use crate::starlark_attr::StarlarkAttrMatcher;
 use ahash::AHashSet;
+use prost::Message as _;
 use regex::Regex;
 use smallvec::SmallVec;
 use std::net::IpAddr;
 use std::sync::Arc;
 use v2ray_common::{Network, V2Error, V2Result};
-use v2ray_core::RoutingContext;
-use v2ray_proto::v2ray::core::app::router::routercommon::{domain, Cidr, Domain, GeoIp};
+use v2ray_core::{FileSystemCapability, RoutingContext};
+use v2ray_proto::v2ray::core::app::router::routercommon::{
+    domain, Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList,
+};
 use v2ray_proto::v2ray::core::app::router::RoutingRule;
 use v2ray_proto::v2ray::core::common::net::{PortList, PortRange};
 
@@ -220,14 +223,144 @@ pub fn parse_port_list_str(spec: &str) -> V2Result<PortList> {
     Ok(PortList { range: ranges })
 }
 
+fn hydrate_geoip(geo: &GeoIp, fs: Option<&dyn FileSystemCapability>) -> V2Result<GeoIp> {
+    if !geo.cidr.is_empty() {
+        return Ok(geo.clone());
+    }
+    let raw_code = if !geo.code.trim().is_empty() {
+        geo.code.trim()
+    } else {
+        geo.country_code.trim()
+    };
+    if raw_code.is_empty() {
+        return Ok(geo.clone());
+    }
+    let Some(fs) = fs else {
+        return Ok(geo.clone());
+    };
+    let (inverse_from_code, code) = if let Some(stripped) = raw_code.strip_prefix('!') {
+        (true, stripped.trim())
+    } else {
+        (false, raw_code)
+    };
+    let asset_name = if geo.file_path.trim().is_empty() {
+        "geoip.dat"
+    } else {
+        geo.file_path.trim()
+    };
+    let bytes = fs.read_asset(asset_name)?;
+    let list = GeoIpList::decode(bytes.as_slice())?;
+    let target = code.to_ascii_uppercase();
+    let matched = list
+        .entry
+        .into_iter()
+        .find(|e| {
+            e.country_code.trim().eq_ignore_ascii_case(&target)
+                || e.code.trim().eq_ignore_ascii_case(&target)
+        })
+        .ok_or_else(|| {
+            V2Error::config(format!(
+                "GeoIP code `{code}` not found in asset `{asset_name}`"
+            ))
+        })?;
+    let mut out = geo.clone();
+    out.cidr = matched.cidr;
+    if out.country_code.is_empty() {
+        out.country_code = target;
+    }
+    if inverse_from_code {
+        out.inverse_match = !out.inverse_match;
+    }
+    Ok(out)
+}
+
+fn domain_matches_geosite_attrs(d: &Domain, required_attrs: &[&str]) -> bool {
+    for &req in required_attrs {
+        let req_lower = req.to_ascii_lowercase();
+        let (negated, key) = if let Some(k) = req_lower.strip_prefix('!') {
+            (true, k)
+        } else {
+            (false, req_lower.as_str())
+        };
+        let has_attr = d.attribute.iter().any(|a| {
+            if !a.key.eq_ignore_ascii_case(key) {
+                return false;
+            }
+            match a.typed_value {
+                Some(domain::attribute::TypedValue::BoolValue(b)) => b,
+                Some(domain::attribute::TypedValue::IntValue(v)) => v != 0,
+                None => true,
+            }
+        });
+        if negated {
+            if has_attr {
+                return false;
+            }
+        } else if !has_attr {
+            return false;
+        }
+    }
+    true
+}
+
+fn hydrate_geosite(gs: &GeoSite, fs: Option<&dyn FileSystemCapability>) -> V2Result<Vec<Domain>> {
+    if !gs.domain.is_empty() {
+        return Ok(gs.domain.clone());
+    }
+    let raw_code = if !gs.code.trim().is_empty() {
+        gs.code.trim()
+    } else {
+        gs.country_code.trim()
+    };
+    if raw_code.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(fs) = fs else {
+        return Ok(Vec::new());
+    };
+    let mut parts = raw_code.split('@');
+    let base_code = parts.next().unwrap_or("").trim();
+    let attrs: Vec<&str> = parts.map(str::trim).filter(|s| !s.is_empty()).collect();
+    let asset_name = if gs.file_path.trim().is_empty() {
+        "geosite.dat"
+    } else {
+        gs.file_path.trim()
+    };
+    let bytes = fs.read_asset(asset_name)?;
+    let list = GeoSiteList::decode(bytes.as_slice())?;
+    let matched = list
+        .entry
+        .into_iter()
+        .find(|e| {
+            e.country_code.trim().eq_ignore_ascii_case(base_code)
+                || e.code.trim().eq_ignore_ascii_case(base_code)
+        })
+        .ok_or_else(|| {
+            V2Error::config(format!(
+                "GeoSite code `{base_code}` not found in asset `{asset_name}`"
+            ))
+        })?;
+    if attrs.is_empty() {
+        Ok(matched.domain)
+    } else {
+        Ok(matched
+            .domain
+            .into_iter()
+            .filter(|d| domain_matches_geosite_attrs(d, &attrs))
+            .collect())
+    }
+}
+
 fn compile_geoip_list(
     geos: &[GeoIp],
     legacy_cidrs: &[Cidr],
+    fs: Option<&dyn FileSystemCapability>,
 ) -> V2Result<Option<SmallVec<[GeoIpMatcher; 2]>>> {
     if !geos.is_empty() {
         let mut matchers = SmallVec::with_capacity(geos.len());
         for g in geos {
-            matchers.push(GeoIpMatcher::from_proto(g)?);
+            let hydrated = hydrate_geoip(g, fs)?;
+            matchers.push(GeoIpMatcher::from_proto(&hydrated)?);
         }
         return Ok(Some(matchers));
     }
@@ -247,6 +380,14 @@ fn compile_geoip_list(
 /// strictly preserving Go `app/router/config.go:BuildCondition` short-circuit ordering.
 #[allow(deprecated)]
 pub fn build_rule_conditions(rule: &RoutingRule) -> V2Result<(Vec<CompiledCondition>, bool)> {
+    build_rule_conditions_with_fs(rule, None)
+}
+
+#[allow(deprecated)]
+pub fn build_rule_conditions_with_fs(
+    rule: &RoutingRule,
+    fs: Option<&dyn FileSystemCapability>,
+) -> V2Result<(Vec<CompiledCondition>, bool)> {
     let mut conds = Vec::with_capacity(6);
     let mut has_target_geoip = false;
 
@@ -256,11 +397,10 @@ pub fn build_rule_conditions(rule: &RoutingRule) -> V2Result<(Vec<CompiledCondit
             CompiledDomainMatcher::from_proto_domains(&rule.domain)?,
         ));
     }
-    let geo_domains: Vec<Domain> = rule
-        .geo_domain
-        .iter()
-        .flat_map(|gs| gs.domain.iter().cloned())
-        .collect();
+    let mut geo_domains: Vec<Domain> = Vec::new();
+    for gs in &rule.geo_domain {
+        geo_domains.extend(hydrate_geosite(gs, fs)?);
+    }
     if !geo_domains.is_empty() {
         conds.push(CompiledCondition::Domain(
             CompiledDomainMatcher::from_proto_domains(&geo_domains)?,
@@ -339,11 +479,11 @@ pub fn build_rule_conditions(rule: &RoutingRule) -> V2Result<(Vec<CompiledCondit
     }
 
     // 6. Target GeoIP & Source GeoIP
-    if let Some(target_geos) = compile_geoip_list(&rule.geoip, &rule.cidr)? {
+    if let Some(target_geos) = compile_geoip_list(&rule.geoip, &rule.cidr, fs)? {
         has_target_geoip = true;
         conds.push(CompiledCondition::TargetGeoIp(target_geos));
     }
-    if let Some(src_geos) = compile_geoip_list(&rule.source_geoip, &rule.source_cidr)? {
+    if let Some(src_geos) = compile_geoip_list(&rule.source_geoip, &rule.source_cidr, fs)? {
         conds.push(CompiledCondition::SourceGeoIp(src_geos));
     }
 

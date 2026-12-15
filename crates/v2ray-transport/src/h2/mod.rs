@@ -8,7 +8,7 @@ use rand::Rng;
 use std::any::Any;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,14 @@ fn pick_random_host<'a>(hosts: &'a [String], fallback: &'a str) -> &'a str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct H2PoolKey {
+    dest: Destination,
+    config_hash: [u8; 32],
+    sock_mark: u32,
+    proxy_tag: Option<String>,
+}
+
 struct PooledH2Conn {
     sender: client::SendRequest<Bytes>,
     meta: ConnectionMeta,
@@ -55,7 +63,7 @@ struct PooledH2Conn {
 }
 
 struct H2ConnectionPool {
-    conns: DashMap<Destination, Arc<PooledH2Conn>>,
+    conns: DashMap<H2PoolKey, Arc<PooledH2Conn>>,
     dial_lock: tokio::sync::Mutex<()>,
 }
 
@@ -93,34 +101,50 @@ fn has_security(sc: Option<&StreamConfig>) -> bool {
 async fn get_or_dial_h2_sender(
     ctx: &SessionContext,
     dest: &Destination,
+    pool_key: &H2PoolKey,
     h2_cfg: &H2Config,
     stream_config: Option<&StreamConfig>,
     env: &TransportEnv,
     instance: &InstanceHandle,
-) -> V2Result<(client::SendRequest<Bytes>, ConnectionMeta)> {
+    allow_pool_reuse: bool,
+) -> V2Result<(
+    Arc<H2ConnectionPool>,
+    client::SendRequest<Bytes>,
+    Arc<PooledH2Conn>,
+    ConnectionMeta,
+    bool,
+)> {
     let pool = env
         .transient_storage()
         .get_or_insert_lifecycle("h2-transport-connection-pool", || {
             Arc::new(H2ConnectionPool::new())
         });
 
-    if let Some(existing) = pool.conns.get(dest) {
-        let entry = Arc::clone(existing.value());
-        drop(existing);
-        if let Ok(ready) = entry.sender.clone().ready().await {
-            return Ok((ready, entry.meta.clone()));
+    if allow_pool_reuse {
+        if let Some(existing) = pool.conns.get(pool_key) {
+            let entry = Arc::clone(existing.value());
+            drop(existing);
+            if let Ok(ready) = entry.sender.clone().ready().await {
+                let meta = entry.meta.clone();
+                return Ok((Arc::clone(&pool), ready, entry, meta, true));
+            }
+            pool.conns
+                .remove_if(pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
-        pool.conns.remove(dest);
     }
 
     let _guard = pool.dial_lock.lock().await;
-    if let Some(existing) = pool.conns.get(dest) {
-        let entry = Arc::clone(existing.value());
-        drop(existing);
-        if let Ok(ready) = entry.sender.clone().ready().await {
-            return Ok((ready, entry.meta.clone()));
+    if allow_pool_reuse {
+        if let Some(existing) = pool.conns.get(pool_key) {
+            let entry = Arc::clone(existing.value());
+            drop(existing);
+            if let Ok(ready) = entry.sender.clone().ready().await {
+                let meta = entry.meta.clone();
+                return Ok((Arc::clone(&pool), ready, entry, meta, true));
+            }
+            pool.conns
+                .remove_if(pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
         }
-        pool.conns.remove(dest);
     }
 
     let sock_cfg = stream_config.and_then(|sc| sc.socket_settings.as_ref());
@@ -160,35 +184,35 @@ async fn get_or_dial_h2_sender(
         .map_err(|e| V2Error::protocol(format!("HTTP/2 client handshake failed: {e}")))?;
 
     let conn_cancel = env.instance_cancel().child_token();
-    let driver_cancel = conn_cancel.clone();
+    let entry = Arc::new(PooledH2Conn {
+        sender: sender.clone(),
+        meta: meta.clone(),
+        cancel: conn_cancel.clone(),
+    });
+
+    let driver_cancel = conn_cancel;
     let pool_weak = Arc::downgrade(&pool);
-    let dest_key = dest.clone();
+    let entry_weak = Arc::downgrade(&entry);
+    let key_clone = pool_key.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = driver_cancel.cancelled() => {}
             _ = h2_conn => {}
         }
         if let Some(p) = pool_weak.upgrade() {
-            p.conns.remove(&dest_key);
+            p.conns
+                .remove_if(&key_clone, |_, cur| Weak::ptr_eq(&Arc::downgrade(cur), &entry_weak));
         }
     });
 
     let ready = sender
-        .clone()
         .ready()
         .await
         .map_err(|e| V2Error::protocol(format!("HTTP/2 sender not ready: {e}")))?;
 
-    pool.conns.insert(
-        dest.clone(),
-        Arc::new(PooledH2Conn {
-            sender,
-            meta: meta.clone(),
-            cancel: conn_cancel,
-        }),
-    );
+    pool.conns.insert(pool_key.clone(), Arc::clone(&entry));
 
-    Ok((ready, meta))
+    Ok((Arc::clone(&pool), ready, entry, meta, false))
 }
 
 /// Full-duplex raw byte stream over an HTTP/2 `SendStream` + `RecvStream` body.
@@ -310,6 +334,10 @@ impl TransportPlugin for H2Transport {
         "h2"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
@@ -319,8 +347,12 @@ impl TransportPlugin for H2Transport {
         instance: &InstanceHandle,
     ) -> V2Result<(BoxedTransportStream, ConnectionMeta)> {
         let h2_cfg = extract_h2_config(stream_config)?;
-        let (mut sender, meta) =
-            get_or_dial_h2_sender(ctx, &dest, &h2_cfg, stream_config, env, instance).await?;
+        let pool_key = H2PoolKey {
+            dest: dest.clone(),
+            config_hash: internet::stream_config_pool_hash(stream_config),
+            sock_mark: ctx.sockopt.mark,
+            proxy_tag: tagged::get_transport_layer_proxy_tag(ctx).map(ToOwned::to_owned),
+        };
 
         let method_str = if h2_cfg.method.is_empty() {
             "PUT"
@@ -330,8 +362,8 @@ impl TransportPlugin for H2Transport {
         let method = Method::from_bytes(method_str.as_bytes())
             .map_err(|e| V2Error::config(format!("invalid HTTP/2 method `{method_str}`: {e}")))?;
         let path = normalize_h2_path(&h2_cfg.path);
-        let fallback_host = dest.host_port_string();
-        let chosen_host = pick_random_host(&h2_cfg.host, &fallback_host);
+        // Match Go `http/config.go:13`: default host is `"www.example.com"` when `host` is empty!
+        let chosen_host = pick_random_host(&h2_cfg.host, "www.example.com");
         let scheme = if has_security(stream_config) {
             "https"
         } else {
@@ -339,41 +371,76 @@ impl TransportPlugin for H2Transport {
         };
         let uri = format!("{scheme}://{chosen_host}{path}");
 
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("accept-encoding", "identity");
+        for attempt in 0..2 {
+            let allow_pool_reuse = attempt == 0;
+            let (pool, mut sender, entry, meta, from_pool) = get_or_dial_h2_sender(
+                ctx,
+                &dest,
+                &pool_key,
+                &h2_cfg,
+                stream_config,
+                env,
+                instance,
+                allow_pool_reuse,
+            )
+            .await?;
 
-        for hdr in &h2_cfg.header {
-            if let Ok(name) = HeaderName::from_bytes(hdr.name.as_bytes()) {
-                for v in &hdr.value {
-                    if let Ok(hv) = HeaderValue::from_str(v) {
-                        req_builder = req_builder.header(name.clone(), hv);
+            let mut req_builder = Request::builder()
+                .method(method.clone())
+                .uri(&uri)
+                .header("accept-encoding", "identity");
+
+            for hdr in &h2_cfg.header {
+                if let Ok(name) = HeaderName::from_bytes(hdr.name.as_bytes()) {
+                    for v in &hdr.value {
+                        if let Ok(hv) = HeaderValue::from_str(v) {
+                            req_builder = req_builder.header(name.clone(), hv);
+                        }
                     }
                 }
             }
+
+            let req = req_builder
+                .body(())
+                .map_err(|e| V2Error::config(format!("invalid HTTP/2 request: {e}")))?;
+
+            let (resp_fut, send_stream) = match sender.send_request(req, false) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    pool.conns
+                        .remove_if(&pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
+                    if from_pool && attempt == 0 {
+                        continue;
+                    }
+                    return Err(V2Error::protocol(format!(
+                        "HTTP/2 send_request failed: {e}"
+                    )));
+                }
+            };
+
+            let resp = match resp_fut.await {
+                Ok(r) => r,
+                Err(e) => {
+                    pool.conns
+                        .remove_if(&pool_key, |_, cur| Arc::ptr_eq(cur, &entry));
+                    if from_pool && attempt == 0 {
+                        continue;
+                    }
+                    return Err(V2Error::protocol(format!("HTTP/2 response failed: {e}")));
+                }
+            };
+            if resp.status() != StatusCode::OK {
+                return Err(V2Error::protocol(format!(
+                    "HTTP/2 unexpected response status {}",
+                    resp.status()
+                )));
+            }
+
+            let recv_stream = resp.into_body();
+            return Ok((Box::new(H2BodyStream::new(send_stream, recv_stream)), meta));
         }
 
-        let req = req_builder
-            .body(())
-            .map_err(|e| V2Error::config(format!("invalid HTTP/2 request: {e}")))?;
-
-        let (resp_fut, send_stream) = sender
-            .send_request(req, false)
-            .map_err(|e| V2Error::protocol(format!("HTTP/2 send_request failed: {e}")))?;
-
-        let resp = resp_fut
-            .await
-            .map_err(|e| V2Error::protocol(format!("HTTP/2 response failed: {e}")))?;
-        if resp.status() != StatusCode::OK {
-            return Err(V2Error::protocol(format!(
-                "HTTP/2 unexpected response status {}",
-                resp.status()
-            )));
-        }
-
-        let recv_stream = resp.into_body();
-        Ok((Box::new(H2BodyStream::new(send_stream, recv_stream)), meta))
+        Err(V2Error::protocol("HTTP/2 dial failed after retry"))
     }
 
     async fn listen_stream(
@@ -580,5 +647,10 @@ mod tests {
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(echoed, big_payload);
         listener.close().await.unwrap();
+    }
+
+    #[test]
+    fn test_h2_default_host_is_www_example_com() {
+        assert_eq!(pick_random_host(&[], "www.example.com"), "www.example.com");
     }
 }

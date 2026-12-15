@@ -319,6 +319,10 @@ impl TransportPlugin for WsTransport {
         "ws"
     }
 
+    fn handles_own_security(&self) -> bool {
+        true
+    }
+
     async fn dial_stream(
         &self,
         ctx: &SessionContext,
