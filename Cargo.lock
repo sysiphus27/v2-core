@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-app-dispatcher"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-app-dns"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "ahash 0.8.17",
  "async-trait",
@@ -4070,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-app-proxyman"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-app-router"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "ahash 0.8.17",
  "arc-swap",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-app-services"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4183,7 +4183,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-binding"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "parking_lot 0.12.5",
  "tokio",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-cli"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "base64",
  "clap",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-common"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "ahash 0.8.17",
  "async-trait",
@@ -4254,7 +4254,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-conf"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "ahash 0.8.17",
  "base64",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-core"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "ahash 0.8.17",
  "async-trait",
@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-distro"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "tokio",
  "v2ray-app-dispatcher",
@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-proto"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "bytes",
  "prost",
@@ -4337,7 +4337,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-proxy"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4403,7 +4403,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-transport"
-version = "5.57.2"
+version = "0.0.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
