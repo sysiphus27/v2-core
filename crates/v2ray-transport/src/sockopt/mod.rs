@@ -233,6 +233,87 @@ fn apply_tcp_keepalive(sock: &Socket, cfg: &SocketConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// True if interface name is a Darwin `utun*` virtual tunnel (never bind direct/proxy sockets to it).
+pub fn is_utun_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("utun")
+}
+
+/// Parse `route -n get default` output on macOS to recover the physical non-`utun` interface name.
+pub fn parse_darwin_default_interface(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        let Some(name) = line
+            .strip_prefix("interface:")
+            .or_else(|| line.strip_prefix("Interface:"))
+        else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() && !is_utun_name(name) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn bind_darwin_interface(sock: &Socket, iface_spec: &str, is_ipv6: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let resolved = if iface_spec.eq_ignore_ascii_case("auto") {
+        let out = std::process::Command::new("route")
+            .args(["-n", "get", "default"])
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "route -n get default failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        parse_darwin_default_interface(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no non-utun default interface found on macOS",
+            )
+        })?
+    } else {
+        if is_utun_name(iface_spec) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to bind outbound socket to utun `{iface_spec}`"),
+            ));
+        }
+        iface_spec.to_string()
+    };
+
+    let cname = std::ffi::CString::new(resolved.as_str())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    if idx == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let idx_u32 = idx as libc::c_uint;
+    let (level, opt) = if is_ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            opt,
+            (&idx_u32 as *const libc::c_uint).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn apply_common_linux_options(
     sock: &Socket,
     is_ipv6: bool,
@@ -246,7 +327,7 @@ fn apply_common_linux_options(
         if effective_mark != 0 {
             sock.set_mark(effective_mark)?;
         }
-        if !cfg.bind_to_device.is_empty() {
+        if !cfg.bind_to_device.is_empty() && !cfg.bind_to_device.eq_ignore_ascii_case("auto") {
             sock.bind_device(Some(cfg.bind_to_device.as_bytes()))?;
         }
         let tproxy_enabled = TProxyMode::try_from(cfg.tproxy)
@@ -263,7 +344,15 @@ fn apply_common_linux_options(
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = effective_mark;
+        if !cfg.bind_to_device.is_empty() {
+            bind_darwin_interface(sock, &cfg.bind_to_device, is_ipv6)?;
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (sock, is_ipv6, cfg, effective_mark);
     }
@@ -848,5 +937,15 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1); // NOT incremented!
         assert!(addrs_os.iter().any(|sa| sa.ip().is_loopback() && sa.port() == 443));
+    }
+
+    #[test]
+    fn darwin_default_iface_parser_skips_utun() {
+        let sample = "   route to: default\n destination: default\n  interface: en0\n";
+        assert_eq!(parse_darwin_default_interface(sample).as_deref(), Some("en0"));
+        let utun_only = "  interface: utun3\n";
+        assert_eq!(parse_darwin_default_interface(utun_only), None);
+        assert!(is_utun_name("utun123"));
+        assert!(!is_utun_name("en0"));
     }
 }

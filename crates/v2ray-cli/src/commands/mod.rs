@@ -1050,10 +1050,14 @@ pub fn convert_tlsmirror_enrollment_link(
 }
 
 pub async fn run_cli() -> Result<(), CliExitError> {
+    let default_level = std::env::var("V2RAY_LOG_LEVEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "info".to_string());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
         .try_init();
 
@@ -1408,10 +1412,18 @@ async fn wait_for_shutdown_signal() {
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = async {
                 if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sighup {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;

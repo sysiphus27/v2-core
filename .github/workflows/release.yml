@@ -44,13 +44,15 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install zig and cargo-zigbuild
         run: |
-          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
           sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
-          echo "/usr/local/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          echo "/usr/local/zig-x86_64-linux-0.15.2" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.cargo/bin"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.19.7/cargo-zigbuild-v0.19.7.x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz \
+            | tar -xJ -C "$HOME/.cargo/bin" --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+          zig version
+          cargo zigbuild --version
       - name: Build ${{ matrix.asset }} (glibc <= 2.34)
         run: |
           cargo zigbuild --release -p v2ray-cli --bin v2ray --target "${{ matrix.target }}.2.34"

@@ -1,3 +1,9 @@
+#[cfg(target_os = "macos")]
+pub mod darwin;
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod plan;
+
 use async_trait::async_trait;
 use dashmap::DashMap;
 use etherparse::{NetSlice, PacketBuilder, SlicedPacket, TransportSlice};
@@ -33,7 +39,8 @@ use v2ray_core::{
 };
 use v2ray_proto::unpack_any;
 use v2ray_proto::v2ray::core::{
-    app::tun::Config as TunProtoConfig, net::packetaddr::PacketAddrType,
+    app::{proxyman::SniffingConfig, tun::Config as TunProtoConfig},
+    net::packetaddr::PacketAddrType,
 };
 
 const MAX_LISTENING_SOCKETS: usize = 128;
@@ -41,6 +48,28 @@ const LISTEN_SOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_UPLINK_CHANNEL_CAP: usize = 64;
 const UDP_FLOW_CHANNEL_CAP: usize = 64;
+
+const ATTR_SNIFF_ENABLED: &str = "__v2ray.sniff.enabled";
+const ATTR_SNIFF_METADATA_ONLY: &str = "__v2ray.sniff.metadata_only";
+const ATTR_SNIFF_OVERRIDE: &str = "__v2ray.sniff.override";
+
+fn inject_tun_sniffing(sniffing: Option<&SniffingConfig>, ctx: &mut SessionContext) {
+    let Some(sc) = sniffing else { return };
+    if !sc.enabled {
+        return;
+    }
+    ctx.content
+        .attributes
+        .insert(ATTR_SNIFF_ENABLED.to_owned(), "true".to_owned());
+    ctx.content.attributes.insert(
+        ATTR_SNIFF_METADATA_ONLY.to_owned(),
+        if sc.metadata_only { "true" } else { "false" }.to_owned(),
+    );
+    ctx.content.attributes.insert(
+        ATTR_SNIFF_OVERRIDE.to_owned(),
+        sc.destination_override.join(","),
+    );
+}
 
 pub trait TunServiceSlot: Feature {}
 impl FeatureSlotTag for dyn TunServiceSlot {
@@ -268,6 +297,7 @@ pub struct HybridPacketEngine {
     user_level: u32,
     packet_encoding: PacketAddrType,
     bypass_ports: Vec<u16>,
+    sniffing_settings: Option<SniffingConfig>,
     dispatcher: Arc<dyn Dispatcher>,
     egress_tx: mpsc::UnboundedSender<Vec<u8>>,
     udp_flows: Arc<DashMap<(SocketAddr, SocketAddr), PerTupleUdpFlowEntry>>,
@@ -319,6 +349,7 @@ impl HybridPacketEngine {
             user_level: cfg.user_level,
             packet_encoding,
             bypass_ports,
+            sniffing_settings: cfg.sniffing_settings.clone(),
             dispatcher,
             egress_tx,
             udp_flows: Arc::new(DashMap::new()),
@@ -485,6 +516,7 @@ impl HybridPacketEngine {
         inb.user_level = self.user_level;
         inb.source = Some(Destination::from_socket_addr(Network::Tcp, client_src));
         ctx.inbound = Some(inb);
+        inject_tun_sniffing(self.sniffing_settings.as_ref(), &mut ctx);
         let dest = Destination::from_socket_addr(Network::Tcp, target_dst);
         ctx.outbound = Some(OutboundSessionInfo::new(dest.clone()));
 
@@ -833,6 +865,7 @@ impl HybridPacketEngine {
         let dispatcher = Arc::clone(&self.dispatcher);
         let tag = Arc::clone(&self.tag);
         let user_level = self.user_level;
+        let sniffing = self.sniffing_settings.clone();
         let egress = self.egress_tx.clone();
         let flows = Arc::clone(&self.udp_flows);
 
@@ -842,6 +875,7 @@ impl HybridPacketEngine {
             inb.user_level = user_level;
             inb.source = Some(Destination::from_socket_addr(Network::Udp, src));
             ctx.inbound = Some(inb);
+            inject_tun_sniffing(sniffing.as_ref(), &mut ctx);
             let target_dest = Destination::from_socket_addr(Network::Udp, dst);
             ctx.outbound = Some(OutboundSessionInfo::new(target_dest.clone()));
 
@@ -906,7 +940,7 @@ impl HybridPacketEngine {
 }
 
 // ============================================================================
-// Linux `/dev/net/tun` & Userspace `UDPBridgeConfig` Service (`v2ray.core.app.tun.Config`)
+// Linux `/dev/net/tun`, macOS `utun`, & Userspace `UDPBridgeConfig` Service
 // ============================================================================
 
 #[cfg(unix)]
@@ -919,56 +953,53 @@ fn set_fd_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn open_linux_tun_fd(if_name: &str) -> io::Result<OwnedFd> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let c_path = CString::new("/dev/net/tun").unwrap();
-    // SAFETY: Standard POSIX `open` on static path `/dev/net/tun` with `O_RDWR | O_NONBLOCK | O_CLOEXEC`.
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw_fd >= 0` is freshly returned by `libc::open` and owned exclusively here.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    let name_bytes = if_name.as_bytes();
-    let copy_len = name_bytes.len().min(libc::IFNAMSIZ - 1);
-    for (i, &b) in name_bytes[..copy_len].iter().enumerate() {
-        ifr.ifr_name[i] = b as libc::c_char;
-    }
-    ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
-
-    // Linux `TUNSETIFF` = `_IOW('T', 202, int)` = `0x400454ca`
-    const TUNSETIFF: libc::Ioctl = 0x4004_54ca as libc::Ioctl;
-    // SAFETY: Valid `ifreq` struct passed to kernel TUN driver `TUNSETIFF` ioctl on `/dev/net/tun` fd.
-    let rc = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF, &ifr) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(owned)
+enum PlatformTunGuard {
+    #[cfg(target_os = "linux")]
+    Linux(linux::LinuxTunGuard),
+    #[cfg(target_os = "macos")]
+    Darwin(darwin::DarwinTunGuard),
+    None,
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_linux_tun_fd(_if_name: &str) -> io::Result<OwnedFd> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "native /dev/net/tun is only supported on Linux",
-    ))
+impl PlatformTunGuard {
+    fn teardown(&mut self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Linux(g) => g.teardown(),
+            #[cfg(target_os = "macos")]
+            Self::Darwin(g) => g.teardown(),
+            Self::None => {}
+        }
+    }
 }
 
-/// Userspace TUN service (`v2ray.core.app.tun.Config`).
+fn open_platform_tun(cfg: &TunProtoConfig) -> io::Result<(OwnedFd, PlatformTunGuard)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (fd, g) = linux::open_and_configure_linux_tun(cfg)?;
+        Ok((fd, PlatformTunGuard::Linux(g)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (fd, g) = darwin::open_and_configure_darwin_utun(cfg)?;
+        Ok((fd, PlatformTunGuard::Darwin(g)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cfg;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native TUN/utun is only supported on Linux and macOS",
+        ))
+    }
+}
+
+/// Userspace TUN / Darwin `utun` service (`v2ray.core.app.tun.Config`).
 pub struct TunService {
     cfg: TunProtoConfig,
     handle: InstanceHandle,
     cancel: CancellationToken,
+    guard: Mutex<Option<PlatformTunGuard>>,
 }
 
 impl TunService {
@@ -977,6 +1008,7 @@ impl TunService {
             cfg,
             handle,
             cancel: CancellationToken::new(),
+            guard: Mutex::new(None),
         }
     }
 }
@@ -1058,15 +1090,23 @@ impl Feature for TunService {
                     }
                 }
             });
+            tracing::info!(
+                name = %self.cfg.name,
+                mtu,
+                "tun up (udp_bridge)"
+            );
             return Ok(());
         }
 
-        // Mode 2: `preopened_fd` or Linux `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`)
-        let tun_fd_res: io::Result<OwnedFd> = if let Some(fd) = self.cfg.preopened_fd {
+        // Mode 2: `preopened_fd`, Linux `/dev/net/tun`, or macOS `utun<N>`
+        let has_darwin_family_hdr = cfg!(target_os = "macos") && self.cfg.preopened_fd.is_none();
+        let tun_res: io::Result<(OwnedFd, PlatformTunGuard)> = if let Some(fd) = self.cfg.preopened_fd
+        {
             #[cfg(unix)]
             {
                 rustix::fd::BorrowedFd::try_from_raw(fd)
                     .and_then(|bfd| rustix::io::dup(bfd).ok())
+                    .map(|owned| (owned, PlatformTunGuard::None))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "invalid preopened_fd")
                     })
@@ -1080,16 +1120,11 @@ impl Feature for TunService {
                 ))
             }
         } else {
-            let name = if self.cfg.name.is_empty() {
-                "tun0"
-            } else {
-                self.cfg.name.as_str()
-            };
-            open_linux_tun_fd(name)
+            open_platform_tun(&self.cfg)
         };
 
-        let owned_fd = match tun_fd_res {
-            Ok(fd) => fd,
+        let (owned_fd, platform_guard) = match tun_res {
+            Ok(pair) => pair,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -1097,12 +1132,14 @@ impl Feature for TunService {
                 ) && std::env::var("V2RAY_TUN_STRICT").as_deref() != Ok("1") =>
             {
                 tracing::warn!(
-                    "TunService: `/dev/net/tun` or `CAP_NET_ADMIN` unavailable ({err}); starting in unprivileged dormant mode (configure `udp_bridge` or `preopened_fd`, or set `V2RAY_TUN_STRICT=1` to fail-hard)"
+                    "TunService: TUN/utun device or privileges unavailable ({err}); starting in unprivileged dormant mode (configure `udp_bridge` or `preopened_fd`, or set `V2RAY_TUN_STRICT=1` to fail-hard)"
                 );
                 return Ok(());
             }
             Err(err) => return Err(V2Error::Io(err)),
         };
+
+        *self.guard.lock() = Some(platform_guard);
 
         // Ensure `O_NONBLOCK` is always applied on both `preopened_fd` and freshly opened TUN fds (`REV-P1-16`).
         #[cfg(unix)]
@@ -1117,10 +1154,17 @@ impl Feature for TunService {
                 tokio::select! {
                     _ = cancel_tx.cancelled() => break,
                     Some(pkt) = egress_rx.recv() => {
+                        let wire_buf;
+                        let to_write: &[u8] = if has_darwin_family_hdr {
+                            wire_buf = plan::prepend_darwin_family(&pkt);
+                            &wire_buf
+                        } else {
+                            &pkt
+                        };
                         loop {
                             let Ok(mut guard) = fd_tx.writable().await else { break };
                             match guard.try_io(|inner| {
-                                rustix::io::write(inner.get_ref(), &pkt)
+                                rustix::io::write(inner.get_ref(), to_write)
                                     .map_err(io::Error::from)
                             }) {
                                 Ok(_) => break,
@@ -1149,7 +1193,16 @@ impl Feature for TunService {
                                 .map_err(io::Error::from)
                         }) {
                             if n > 0 {
-                                let _ = engine.ingest_l3_packet(&buf[..n]).await;
+                                let raw = &buf[..n];
+                                let l3 = if has_darwin_family_hdr {
+                                    match plan::strip_darwin_family(raw) {
+                                        Some(p) => p,
+                                        None => continue,
+                                    }
+                                } else {
+                                    raw
+                                };
+                                let _ = engine.ingest_l3_packet(l3).await;
                             }
                         }
                     }
@@ -1163,11 +1216,32 @@ impl Feature for TunService {
             }
         });
 
+        let if_name = if self.cfg.name.is_empty() {
+            if cfg!(target_os = "macos") {
+                "utun123"
+            } else {
+                "tun0"
+            }
+        } else {
+            self.cfg.name.as_str()
+        };
+        tracing::info!(
+            name = %if_name,
+            mtu,
+            ips = self.cfg.ips.len(),
+            routes = self.cfg.routes.len(),
+            "tun up"
+        );
+
         Ok(())
     }
 
     async fn close(&self) -> V2Result<()> {
         self.cancel.cancel();
+        if let Some(mut g) = self.guard.lock().take() {
+            g.teardown();
+        }
+        tracing::info!(name = %self.cfg.name, "tun down");
         Ok(())
     }
 }
