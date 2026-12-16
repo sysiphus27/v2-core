@@ -406,7 +406,16 @@ impl V5ImplementationRegistry {
 
                 if !fopt.convert_time_parse_ip.is_empty() {
                     if let Some(ip_str) = val.as_str() {
-                        let parsed = parse_ip_bytes_go_compat(ip_str);
+                        let parsed =
+                            if desc.full_name() == "v2ray.core.app.router.routercommon.CIDR" {
+                                let cidr_prefix = desc
+                                    .get_field_by_name("prefix")
+                                    .and_then(|pfd| msg.get_field(&pfd).as_u32())
+                                    .unwrap_or(0);
+                                parse_cidr_ip_bytes(ip_str, cidr_prefix)
+                            } else {
+                                parse_ip_bytes_go_compat(ip_str)
+                            };
                         ip_writes.push((fopt.convert_time_parse_ip.clone(), parsed));
                     }
                 }
@@ -532,6 +541,25 @@ fn parse_ip_bytes_go_compat(ip_text: &str) -> Bytes {
         Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
             Some(v4) => Bytes::copy_from_slice(&v4.octets()),
             None => Bytes::copy_from_slice(&v6.octets()),
+        },
+        Err(_) => Bytes::new(),
+    }
+}
+
+/// Parse `CIDR.ip_addr` into 4-byte IPv4 or 16-byte IPv6 octets while preserving 16-byte form
+/// for IPv4-mapped IPv6 CIDRs whose `prefix` is in IPv6 bit coordinates (e.g. `::ffff:0:0/96`,
+/// `::ffff:0.0.0.0/96`, `::ffff:192.168.1.0/120`).
+fn parse_cidr_ip_bytes(ip_text: &str, prefix: u32) -> Bytes {
+    let trimmed = ip_text.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => Bytes::copy_from_slice(&v4.octets()),
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) if (1..=32).contains(&prefix) => Bytes::copy_from_slice(&v4.octets()),
+            _ => Bytes::copy_from_slice(&v6.octets()),
         },
         Err(_) => Bytes::new(),
     }
@@ -1578,6 +1606,21 @@ mod tests {
         let cidr: Cidr = unpack_any(&cidr_any).unwrap();
         assert_eq!(cidr.ip, vec![192, 168, 1, 1]);
         assert_eq!(cidr.prefix, 24);
+
+        // 5b. IPv4-mapped IPv6 CIDRs (`::ffff:0:0/96`, `::ffff:0.0.0.0/96`, `::ffff:192.168.1.0/120`)
+        // keep 16-byte IPv6 representation so `prefix` in 96..=128 is valid!
+        for raw in [
+            &br#"{"ip_addr":"::ffff:0.0.0.0","prefix":96}"#[..],
+            &br#"{"ip_addr":"::ffff:0:0","prefix":96}"#[..],
+        ] {
+            let mapped_any = reg
+                .load_by_alias(&ctx, "any", "#v2ray.core.app.router.routercommon.CIDR", raw)
+                .unwrap();
+            let mapped_cidr: Cidr = unpack_any(&mapped_any).unwrap();
+            assert_eq!(mapped_cidr.ip.len(), 16);
+            assert_eq!(&mapped_cidr.ip[10..12], &[0xff, 0xff]);
+            assert_eq!(mapped_cidr.prefix, 96);
+        }
 
         // 6. `(field_opt).convert_time_resource_loading` computes SHA-256 into `resource_hash`!
         let geoip_any = reg

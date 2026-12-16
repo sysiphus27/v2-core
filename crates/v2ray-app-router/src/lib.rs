@@ -660,4 +660,79 @@ mod tests {
         assert!(router.pick_route(&mut ctx_skip).await.is_err());
         assert_eq!(ok_dns.calls.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn sr_cnip_bypass_tun_ipv4_mapped_slash_96_does_not_swallow_public_ipv4() {
+        let cfg = RouterConfig {
+            domain_strategy: DomainStrategy::IpIfNonMatch as i32,
+            rule: vec![
+                // Rule 0: [General] bypass-tun (192.168.0.0/16 + ::ffff:0:0/96) -> direct
+                RoutingRule {
+                    target_tag: Some(routing_rule::TargetTag::Tag("direct".to_owned())),
+                    geoip: vec![GeoIp {
+                        cidr: vec![
+                            Cidr {
+                                ip: vec![192, 168, 0, 0],
+                                prefix: 16,
+                                ip_addr: String::new(),
+                            },
+                            Cidr {
+                                ip: std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0)
+                                    .octets()
+                                    .to_vec(),
+                                prefix: 96,
+                                ip_addr: String::new(),
+                            },
+                        ],
+                        ..GeoIp::default()
+                    }],
+                    ..RoutingRule::default()
+                },
+                // Rule 1: Telegram IP-CIDR -> proxy
+                geo_rule("proxy", [91, 108, 56, 0], 22),
+                // Rule 2: CN IP -> direct
+                geo_rule("direct", [223, 5, 5, 0], 24),
+            ],
+            balancing_rule: vec![],
+        };
+
+        let nx_dns = Arc::new(CountingDns {
+            calls: AtomicUsize::new(0),
+            result: None,
+        });
+        let router = DefaultRouter::with_components(
+            &cfg,
+            Arc::clone(&nx_dns) as _,
+            Arc::new(EmptyOm),
+            None,
+        )
+        .unwrap();
+
+        let route_ip = |ip: &str| {
+            let mut ctx = empty_routing_ctx("");
+            ctx.target_domain = None;
+            ctx.target_ips = vec![ip.parse().unwrap()];
+            ctx
+        };
+
+        // LAN IPv4 -> direct
+        let mut c_lan = route_ip("192.168.1.10");
+        assert_eq!(router.pick_route(&mut c_lan).await.unwrap().target_tag.as_ref(), "direct");
+
+        // Telegram IPv4 -> proxy (MUST NOT be swallowed by `::ffff:0:0/96` in Rule 0!)
+        let mut c_tg = route_ip("91.108.56.10");
+        assert_eq!(router.pick_route(&mut c_tg).await.unwrap().target_tag.as_ref(), "proxy");
+
+        // CN IPv4 -> direct
+        let mut c_cn = route_ip("223.5.5.5");
+        assert_eq!(router.pick_route(&mut c_cn).await.unwrap().target_tag.as_ref(), "direct");
+
+        // Unmatched public IPv4 (e.g. 8.8.8.8) -> NoRoute (falls through to default `proxy` outbound!)
+        let mut c_pub = route_ip("8.8.8.8");
+        assert!(matches!(router.pick_route(&mut c_pub).await, Err(V2Error::NoRoute)));
+
+        // Raw IPv4-mapped IPv6 `::ffff:8.8.8.8` -> matches `::ffff:0:0/96` in Rule 0 -> direct
+        let mut c_v6m = route_ip("::ffff:8.8.8.8");
+        assert_eq!(router.pick_route(&mut c_v6m).await.unwrap().target_tag.as_ref(), "direct");
+    }
 }

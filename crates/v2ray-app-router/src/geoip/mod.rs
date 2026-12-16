@@ -56,8 +56,10 @@ impl IpRangeSet {
                     let mut oct = [0u8; 16];
                     oct.copy_from_slice(&cidr.ip);
                     let ip6 = Ipv6Addr::from(oct);
-                    // Unmap IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..128`), matching Go `netaddrIP.Unmap()`.
-                    if let (Some(mapped_v4), true) = (ip6.to_ipv4_mapped(), cidr.prefix >= 96) {
+                    // Unmap specific IPv4-mapped IPv6 subnets (`::ffff:a.b.c.d/97..=128`) into `v4`,
+                    // while keeping `::ffff:0:0/96` (`prefix <= 96`, RFC 4291 IPv4-mapped IPv6 block)
+                    // in `v6` so it matches `IpAddr::V6(::ffff:...)` without hijacking native `0.0.0.0/0` IPv4.
+                    if let (Some(mapped_v4), true) = (ip6.to_ipv4_mapped(), cidr.prefix > 96) {
                         v4.push(ipv4_cidr_range(mapped_v4, cidr.prefix - 96));
                     } else {
                         v6.push(ipv6_cidr_range(ip6, cidr.prefix));
@@ -114,7 +116,7 @@ impl IpRangeSet {
                             "IPv6 CIDR prefix > 128 in `{s}`"
                         )));
                     }
-                    if let (Some(mapped_v4), true) = (ip6.to_ipv4_mapped(), prefix >= 96) {
+                    if let (Some(mapped_v4), true) = (ip6.to_ipv4_mapped(), prefix > 96) {
                         v4.push(ipv4_cidr_range(mapped_v4, prefix - 96));
                     } else {
                         v6.push(ipv6_cidr_range(ip6, prefix));
@@ -135,23 +137,34 @@ impl IpRangeSet {
         self.v6.len()
     }
 
+    #[inline]
+    fn contains_v4(&self, v4: Ipv4Addr) -> bool {
+        let x = v4.to_bits();
+        let i = self.v4.partition_point(|&(lo, _)| lo <= x);
+        i > 0 && x <= self.v4[i - 1].1
+    }
+
+    #[inline]
+    fn contains_v6(&self, v6: Ipv6Addr) -> bool {
+        let x = v6.to_bits();
+        let i = self.v6.partition_point(|&(lo, _)| lo <= x);
+        i > 0 && x <= self.v6[i - 1].1
+    }
+
     /// $O(\log N)$ binary-search membership lookup via `slice::partition_point`,
-    /// automatically unwrapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`).
+    /// automatically unwrapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) while also
+    /// checking 128-bit IPv6 ranges (e.g. `::ffff:0:0/96` in `bypass-tun` / IPv6 bogon rules).
     #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(v4) => {
-                let x = v4.to_bits();
-                let i = self.v4.partition_point(|&(lo, _)| lo <= x);
-                i > 0 && x <= self.v4[i - 1].1
-            }
+            IpAddr::V4(v4) => self.contains_v4(v4),
             IpAddr::V6(v6) => {
                 if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return self.contains(IpAddr::V4(mapped));
+                    if self.contains_v4(mapped) {
+                        return true;
+                    }
                 }
-                let x = v6.to_bits();
-                let i = self.v6.partition_point(|&(lo, _)| lo <= x);
-                i > 0 && x <= self.v6[i - 1].1
+                self.contains_v6(v6)
             }
         }
     }
@@ -352,5 +365,36 @@ mod tests {
         assert!(m_pos.matches("1.1.1.1".parse().unwrap()));
         assert!(!m_neg.matches("1.1.1.1".parse().unwrap()));
         assert!(m_neg.matches("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv4_mapped_slash_96_matches_v6_mapped_without_hijacking_native_ipv4() {
+        // `::ffff:0:0/96` (and `::ffff:0.0.0.0/96`) appears in Shadowrocket `sr_cnip.conf` `bypass-tun`.
+        // It MUST NOT turn into `0.0.0.0/0` for native IPv4 packets, while still matching `IpAddr::V6(::ffff:...)`.
+        let proto_cidrs = vec![
+            Cidr {
+                ip: Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0).octets().to_vec(),
+                prefix: 96,
+                ip_addr: String::new(),
+            },
+            Cidr {
+                ip: Ipv4Addr::new(10, 0, 0, 0).octets().to_vec(),
+                prefix: 8,
+                ip_addr: String::new(),
+            },
+        ];
+        let set = IpRangeSet::from_proto_cidrs(&proto_cidrs).unwrap();
+        assert!(set.contains("10.1.2.3".parse().unwrap()));
+        assert!(!set.contains("8.8.8.8".parse().unwrap()));
+        assert!(!set.contains("142.250.80.46".parse().unwrap()));
+        assert!(set.contains("::ffff:8.8.8.8".parse().unwrap()));
+        assert!(!set.contains("2001:4860:4860::8888".parse().unwrap()));
+
+        // Specific mapped subnets (`/97..=128`) still unmap and match both native IPv4 and mapped IPv6.
+        let sub = IpRangeSet::from_cidr_strs(["::ffff:192.168.1.0/120"]).unwrap();
+        assert!(sub.contains("192.168.1.42".parse().unwrap()));
+        assert!(sub.contains("::ffff:192.168.1.42".parse().unwrap()));
+        assert!(!sub.contains("192.168.2.1".parse().unwrap()));
+        assert!(!sub.contains("8.8.8.8".parse().unwrap()));
     }
 }

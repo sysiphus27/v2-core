@@ -148,7 +148,7 @@ impl ExpectedIpMatcher {
         if prefix > 128 {
             return Err(V2Error::config("DNS expectIPs IPv6 prefix > 128"));
         }
-        if let (Some(mapped), true) = (ip6.to_ipv4_mapped(), prefix >= 96) {
+        if let (Some(mapped), true) = (ip6.to_ipv4_mapped(), prefix > 96) {
             return Self::push_ipv4(mapped, prefix - 96, v4);
         }
         let bits = ip6.to_bits();
@@ -217,7 +217,7 @@ impl ExpectedIpMatcher {
             IpAddr::V4(ip4) => self.contains_v4(ip4.to_bits()),
             IpAddr::V6(ip6) => {
                 if let Some(mapped) = ip6.to_ipv4_mapped() {
-                    self.contains_v4(mapped.to_bits())
+                    self.contains_v4(mapped.to_bits()) || self.contains_v6(ip6.to_bits())
                 } else {
                     self.contains_v6(ip6.to_bits())
                 }
