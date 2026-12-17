@@ -118,6 +118,7 @@ jobs:
       - name: Build v2ray-darwin-arm64 and v2ray-darwin-amd64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
         run: |
           cargo zigbuild --release -p v2ray-cli --bin v2ray --target aarch64-apple-darwin
           cargo zigbuild --release -p v2ray-cli --bin v2ray --target x86_64-apple-darwin
