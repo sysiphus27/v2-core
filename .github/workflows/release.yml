@@ -94,22 +94,42 @@ jobs:
           path: dist/v2ray-linux-amd64-musl
 
   darwin:
-    runs-on: macos-15-intel
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Build v2ray-darwin-arm64 and v2ray-darwin-amd64
+      - name: Install zig, cargo-zigbuild, and rcodesign
         run: |
-          cargo build --release -p v2ray-cli --bin v2ray --target aarch64-apple-darwin
-          cargo build --release -p v2ray-cli --bin v2ray --target x86_64-apple-darwin
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          echo "/usr/local/zig-x86_64-linux-0.15.2" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz \
+            | tar -xJ -C "$HOME/.cargo/bin" --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+          curl -fsSL "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.cargo/bin" --strip-components=1 apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign
+          export PATH="/usr/local/zig-x86_64-linux-0.15.2:$HOME/.cargo/bin:$PATH"
+          zig version
+          cargo-zigbuild --version
+          rcodesign --version
+      - name: Build v2ray-darwin-arm64 and v2ray-darwin-amd64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo zigbuild --release -p v2ray-cli --bin v2ray --target aarch64-apple-darwin
+          cargo zigbuild --release -p v2ray-cli --bin v2ray --target x86_64-apple-darwin
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/v2ray dist/v2ray-darwin-arm64
           cp target/x86_64-apple-darwin/release/v2ray dist/v2ray-darwin-amd64
+          rcodesign sign dist/v2ray-darwin-arm64
+          rcodesign sign dist/v2ray-darwin-amd64
           chmod +x dist/v2ray-darwin-arm64 dist/v2ray-darwin-amd64
           file dist/v2ray-darwin-arm64 dist/v2ray-darwin-amd64
-          dist/v2ray-darwin-amd64 version
+          file dist/v2ray-darwin-arm64 | grep -q "Mach-O 64-bit"
+          file dist/v2ray-darwin-amd64 | grep -q "Mach-O 64-bit"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-darwin
